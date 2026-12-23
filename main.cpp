@@ -149,9 +149,14 @@ struct Transaction {
     std::string senderPublicKeyHex;
     std::string signatureHex;
 
+    std::string getHash() const {
+        return blake3_256_hex(rawTx + "|" + signatureHex);
+    }
+
     std::string toJson() const {
         std::stringstream ss;
-        ss << "{\"from\":\"" << from << "\",\"to\":\"" << to
+        ss << "{\"txHash\":\"" << getHash()
+           << "\",\"from\":\"" << from << "\",\"to\":\"" << to
            << "\",\"amountQuants\":" << amountQuants
            << ",\"nonce\":" << nonce
            << ",\"raw\":\"" << escapeJson(rawTx)
@@ -717,8 +722,8 @@ int main(int argc, char* argv[]) {
   </header>
 
   <div class="search-bar">
-    <input id="addrInput" type="text" placeholder="Inspect QX... wallet address (balance & nonce)">
-    <button onclick="lookupAddress()">Search Address</button>
+    <input id="addrInput" type="text" placeholder="Search QX... address OR 64-char BLAKE3 TX Hash...">
+    <button onclick="lookupAddress()">Search</button>
   </div>
 
   <div id="addrResult" class="search-result"></div>
@@ -737,21 +742,39 @@ int main(int argc, char* argv[]) {
 
   <script>
     async function lookupAddress() {
-      const addr = document.getElementById('addrInput').value.trim();
+      const q = document.getElementById('addrInput').value.trim();
       const box = document.getElementById('addrResult');
-      if (!addr.startsWith('QX') || addr.length !== 42) {
-        box.style.display = 'block';
-        box.innerHTML = '<span style="color:#fb7185;">Invalid QX address format (expected 42 characters starting with QX).</span>';
-        return;
-      }
-      const res = await fetch('/rpc/balance?address=' + encodeURIComponent(addr));
-      const data = await res.json();
       box.style.display = 'block';
-      box.innerHTML = `
-        <div style="font-size:12px;color:#a5b4fc;margin-bottom:4px;">ADDRESS OVERVIEW</div>
-        <div style="font-family:monospace;font-size:13px;word-break:break-all;margin-bottom:8px;">${data.address}</div>
-        <div style="font-size:18px;font-weight:700;font-family:monospace;color:#34d399;">Balance: ${Number(data.balanceQXC).toFixed(4)} QXC <span style="color:#a1a1aa;font-size:13px;">(Next Nonce: #${data.nonce})</span></div>
-      `;
+
+      if (q.startsWith('QX') && q.length === 42) {
+        const res = await fetch('/rpc/balance?address=' + encodeURIComponent(q));
+        const data = await res.json();
+        box.innerHTML = `
+          <div style="font-size:12px;color:#a5b4fc;margin-bottom:4px;">ADDRESS OVERVIEW</div>
+          <div style="font-family:monospace;font-size:13px;word-break:break-all;margin-bottom:8px;">${data.address}</div>
+          <div style="font-size:18px;font-weight:700;font-family:monospace;color:#34d399;">Balance: ${Number(data.balanceQXC).toFixed(4)} QXC <span style="color:#a1a1aa;font-size:13px;">(Next Nonce: #${data.nonce})</span></div>
+        `;
+      } else if (q.length === 64) {
+        const res = await fetch('/rpc/tx?hash=' + encodeURIComponent(q));
+        const data = await res.json();
+        if (!res.ok || !data.found) {
+          box.innerHTML = '<span style="color:#fb7185;">Transaction hash not found on chain or mempool.</span>';
+          return;
+        }
+        const tx = data.tx;
+        const badge = data.blockHeight !== null ? `Confirmed in Block #${data.blockHeight}` : 'Pending in Mempool';
+        box.innerHTML = `
+          <div style="font-size:12px;color:#34d399;font-weight:700;margin-bottom:6px;">TRANSACTION DETAILS • ${badge}</div>
+          <div style="font-family:monospace;font-size:11px;word-break:break-all;color:#e4e4e7;line-height:1.6;">
+            <strong>TX Hash:</strong> ${tx.txHash}<br>
+            <strong>From:</strong> &nbsp;&nbsp;&nbsp;${tx.from}<br>
+            <strong>To:</strong> &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;${tx.to}<br>
+            <strong>Amount:</strong> &nbsp;<span style="color:#34d399;">${(tx.amountQuants / 100000000).toFixed(4)} QXC</span> (+ 0.001 QXC Fee) | Nonce #${tx.nonce}
+          </div>
+        `;
+      } else {
+        box.innerHTML = '<span style="color:#fb7185;">Enter a valid 42-char QX address OR a 64-char BLAKE3 TX hash.</span>';
+      }
     }
 
     async function loadExplorer() {
@@ -774,7 +797,7 @@ int main(int argc, char* argv[]) {
           const rewardQxc = (b.rewardQuants / 100000000).toFixed(2);
           const txsHtml = b.transactions && b.transactions.length > 0
             ? `<div class="tx-box"><div style="font-size:11px;color:#34d399;font-weight:600;">${b.transactions.length} Verified Post-Quantum Transaction(s)</div>` +
-              b.transactions.map(tx => `<div class="tx-pill">From: ${tx.from}<br>To: &nbsp;&nbsp;${tx.to}<br>Amount: <strong>${(tx.amountQuants / 100000000).toFixed(4)} QXC</strong> (+ 0.001 QXC Fee) | Nonce #${tx.nonce}</div>`).join('') +
+              b.transactions.map(tx => `<div class="tx-pill"><span style="color:#818cf8;">TX Hash: ${tx.txHash}</span><br>From: ${tx.from}<br>To: &nbsp;&nbsp;${tx.to}<br>Amount: <strong>${(tx.amountQuants / 100000000).toFixed(4)} QXC</strong> (+ 0.001 QXC Fee) | Nonce #${tx.nonce}</div>`).join('') +
               `</div>`
             : '';
 
@@ -819,6 +842,30 @@ int main(int argc, char* argv[]) {
            << ",\"totalSupplyQXC\":" << std::fixed << std::setprecision(2)
            << (node.totalEmittedSupply / (double)QUANTS_PER_QXC) << "}";
         res.set_content(ss.str(), "application/json");
+    });
+
+        rpc.Get("/rpc/tx", [](const httplib::Request& req, httplib::Response& res) {
+        std::string qHash = req.has_param("hash") ? req.get_param_value("hash") : "";
+        std::lock_guard<std::mutex> lock(node.mtx);
+
+        // Mempool durchsuchen
+        for (const auto& tx : node.mempool) {
+            if (tx.getHash() == qHash) {
+                res.set_content("{\"found\":true,\"status\":\"Pending (Mempool)\",\"blockHeight\":null,\"tx\":" + tx.toJson() + "}", "application/json");
+                return;
+            }
+        }
+        // Bestätigte Blöcke durchsuchen
+        for (const auto& b : node.chain) {
+            for (const auto& tx : b.transactions) {
+                if (tx.getHash() == qHash) {
+                    res.set_content("{\"found\":true,\"status\":\"Confirmed\",\"blockHeight\":" + std::to_string(b.height) + ",\"tx\":" + tx.toJson() + "}", "application/json");
+                    return;
+                }
+            }
+        }
+        res.status = 404;
+        res.set_content("{\"found\":false,\"error\":\"Transaction hash not found.\"}", "application/json");
     });
 
     rpc.Get("/rpc/balance", [](const httplib::Request& req, httplib::Response& res) {
@@ -875,7 +922,7 @@ int main(int argc, char* argv[]) {
 
         std::cout << "[MEMPOOL] Verified TX accepted: " << amtDouble << " QXC -> Broadcasting to peers...\n";
         broadcastToPeers("/p2p/receive_tx", tx.toJson());
-        res.set_content("{\"ok\":true}", "application/json");
+        res.set_content("{\"ok\":true,\"txHash\":\"" + tx.getHash() + "\"}", "application/json");
     });
     // === P2P NETWORK ENDPOINTS ===
     rpc.Post("/p2p/register", [](const httplib::Request& req, httplib::Response& res) {
@@ -886,7 +933,7 @@ int main(int argc, char* argv[]) {
                 std::cout << "[P2P] New peer connected: " << peer << "\n";
             }
         }
-        res.set_content("{\"ok\":true}", "application/json");
+        res.set_content("{\"ok\":true,\"txHash\":\"" + tx.getHash() + "\"}", "application/json");
     });
 
     // P2P Peer-Exchange: Share known peers across the mesh network
@@ -931,7 +978,7 @@ int main(int argc, char* argv[]) {
         std::lock_guard<std::mutex> lock(node.mtx);
         for (const auto& existing : node.mempool) {
             if (existing.signatureHex == tx.signatureHex) {
-                res.set_content("{\"ok\":true}", "application/json");
+                res.set_content("{\"ok\":true,\"txHash\":\"" + tx.getHash() + "\"}", "application/json");
                 return;
             }
         }
@@ -939,7 +986,7 @@ int main(int argc, char* argv[]) {
             node.mempool.push_back(tx);
             std::cout << "[P2P MEMPOOL] Received valid TX from peer: " << tx.from.substr(0, 10) << "...\n";
         }
-        res.set_content("{\"ok\":true}", "application/json");
+        res.set_content("{\"ok\":true,\"txHash\":\"" + tx.getHash() + "\"}", "application/json");
     });
 
     rpc.Post("/p2p/receive_block", [](const httplib::Request& req, httplib::Response& res) {
@@ -967,7 +1014,7 @@ int main(int argc, char* argv[]) {
         } else if (needFullSync) {
             std::thread(syncWithPeers).detach();
         }
-        res.set_content("{\"ok\":true}", "application/json");
+        res.set_content("{\"ok\":true,\"txHash\":\"" + tx.getHash() + "\"}", "application/json");
     });
 
     // Initial P2P Chain Sync on startup + periodic background sync
@@ -1009,5 +1056,7 @@ int main(int argc, char* argv[]) {
     OQS_destroy();
     return 0;
 }
+
+
 
 
