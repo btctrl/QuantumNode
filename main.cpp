@@ -16,6 +16,7 @@
 #include <fstream>
 #include <filesystem>
 #include <csignal>
+#include <algorithm>
 #include <oqs/oqs.h>
 #include <openssl/evp.h>
 
@@ -255,7 +256,7 @@ struct Block {
 
 // Direkt unter struct Block { ... }; einfügen:
 Block parseBlockJson(const std::string& json);
-bool validateBlock(const Block& b, const Block& prevBlock);
+bool validateBlock(const Block& b, const Block& prevBlock, uint64_t priorEmittedSupply = 0);
 
 // === PRODUCTION LOGGER & PEER PERSISTENCE ===
 enum class LogLevel { DEBUG = 0, INFO = 1, WARN = 2, ERR = 3 };
@@ -437,13 +438,26 @@ Block parseBlockJson(const std::string& json) {
 }
 
 // Validates PoW hash, link to previous block, and ML-DSA-65 signatures
-bool validateBlock(const Block& b, const Block& prevBlock) {
+bool validateBlock(const Block& b, const Block& prevBlock, uint64_t priorEmittedSupply = 0) {
     if (b.height != prevBlock.height + 1) return false;
     if (b.prevHash != prevBlock.hash) return false;
+
+    // Zeitstempel-Schutz: Nicht älter als Vorgänger und max. 120s in der Zukunft
+    uint64_t nowTs = static_cast<uint64_t>(std::time(nullptr));
+    if (b.timestamp < prevBlock.timestamp || b.timestamp > nowTs + 120) return false;
+
+    // Block-Reward-Schutz: Darf den maximal erlaubten Emissions-Reward nicht überschreiten
+    if (priorEmittedSupply > 0) {
+        uint64_t maxAllowedReward = calculateBlockReward(priorEmittedSupply);
+        if (b.rewardQuants > maxAllowedReward) return false;
+    }
+
     if (!meetsDifficulty(b.hash, b.difficulty)) return false;
     if (memoryHardPoWHash(b.buildHeader(), b.nonce) != b.hash) return false;
 
+    std::set<std::string> seenTxs;
     for (const auto& tx : b.transactions) {
+        if (!seenTxs.insert(tx.getHash()).second) return false; // Keine doppelte TX im selben Block
         if (!verifyPostQuantumTransaction(tx)) return false;
     }
     return true;
@@ -813,6 +827,21 @@ int main(int argc, char* argv[]) {
     <div class="stat-card"><div class="stat-label">Mempool TXs</div><div class="stat-val" id="stMempool">-</div></div>
   </div>
 
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin-bottom:24px;">
+    <div class="stat-card">
+      <div class="stat-label">Emission &amp; Block Reward</div>
+      <div style="font-size:15px;font-weight:700;font-family:monospace;color:#34d399;margin-bottom:6px;" id="stReward">Next Reward: - QXC</div>
+      <div style="background:#09090b;border-radius:999px;height:8px;overflow:hidden;border:1px solid #27272a;margin-bottom:6px;">
+        <div id="supplyBar" style="background:linear-gradient(90deg,#6366f1,#34d399);height:100%;width:0%;"></div>
+      </div>
+      <div style="font-size:11px;color:#a1a1aa;font-family:monospace;" id="stSupplyPct">0.0000% of 100,000,000 QXC Cap</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Top Holders (Rich List)</div>
+      <div id="richListBox" style="font-family:monospace;font-size:11px;color:#d4d4d8;line-height:1.7;">Loading...</div>
+    </div>
+  </div>
+
   <h2>Latest Blocks (Newest First)</h2>
   <div id="blocksList">Loading blockchain...</div>
 
@@ -823,12 +852,22 @@ int main(int argc, char* argv[]) {
       box.style.display = 'block';
 
       if (q.startsWith('QX') && q.length === 42) {
-        const res = await fetch('/rpc/balance?address=' + encodeURIComponent(q));
+        const res = await fetch('/rpc/address_details?address=' + encodeURIComponent(q));
         const data = await res.json();
+        const evHtml = data.events && data.events.length > 0
+          ? `<div style="margin-top:12px;border-top:1px solid rgba(255,255,255,0.1);padding-top:10px;"><div style="font-size:11px;color:#a5b4fc;margin-bottom:6px;">RECENT ON-CHAIN ACTIVITY (${data.events.length})</div>` +
+            data.events.map(ev => {
+              const col = ev.type === 'out' ? '#fb7185' : '#34d399';
+              const pre = ev.type === 'out' ? '-' : '+';
+              return `<div class="tx-pill"><strong style="color:${col};">${pre}${Number(ev.amountQXC).toFixed(4)} QXC</strong> • Block #${ev.block} • ${ev.counterparty}<br><span style="color:#818cf8;">Hash: ${ev.hash}</span></div>`;
+            }).join('') + `</div>`
+          : '<div style="margin-top:8px;font-size:11px;color:#a1a1aa;">No transactions or mined blocks found for this address yet.</div>';
+
         box.innerHTML = `
           <div style="font-size:12px;color:#a5b4fc;margin-bottom:4px;">ADDRESS OVERVIEW</div>
           <div style="font-family:monospace;font-size:13px;word-break:break-all;margin-bottom:8px;">${data.address}</div>
           <div style="font-size:18px;font-weight:700;font-family:monospace;color:#34d399;">Balance: ${Number(data.balanceQXC).toFixed(4)} QXC <span style="color:#a1a1aa;font-size:13px;">(Next Nonce: #${data.nonce})</span></div>
+          ${evHtml}
         `;
       } else if (q.length === 64) {
         const res = await fetch('/rpc/tx?hash=' + encodeURIComponent(q));
@@ -855,9 +894,17 @@ int main(int argc, char* argv[]) {
 
     async function loadExplorer() {
       try {
-        const [stRes, chRes] = await Promise.all([fetch('/rpc/status'), fetch('/p2p/chain')]);
+        const [stRes, chRes, rlRes] = await Promise.all([fetch('/rpc/status'), fetch('/p2p/chain'), fetch('/rpc/richlist')]);
         const st = await stRes.json();
         const chain = await chRes.json();
+        const rl = await rlRes.json();
+
+        document.getElementById('stReward').innerText = `Next Reward: ${Number(rl.nextRewardQXC).toFixed(4)} QXC`;
+        document.getElementById('supplyBar').style.width = `${Math.min(100, Math.max(0.5, rl.supplyProgressPct))}%`;
+        document.getElementById('stSupplyPct').innerText = `${Number(rl.supplyProgressPct).toFixed(5)}% of 100,000,000 QXC Cap`;
+        document.getElementById('richListBox').innerHTML = rl.holders.length > 0
+          ? rl.holders.map((h, idx) => `<div style="display:flex;justify-content:space-between;gap:8px;"><span style="cursor:pointer;color:#a5b4fc;" onclick="document.getElementById('addrInput').value='${h.address}';lookupAddress();">#${idx+1} ${h.address.slice(0,12)}...${h.address.slice(-8)}</span><strong style="color:#34d399;">${Number(h.balanceQXC).toFixed(2)} QXC</strong></div>`).join('')
+          : 'No balances yet.';
 
         document.getElementById('netMode').innerText = `${st.network} (${st.mode})`;
         document.getElementById('stHeight').innerText = `#${st.height}`;
@@ -944,6 +991,68 @@ int main(int argc, char* argv[]) {
         res.set_content("{\"found\":false,\"error\":\"Transaction hash not found.\"}", "application/json");
     });
 
+        rpc.Get("/rpc/richlist", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(node.mtx);
+        std::vector<std::pair<std::string, uint64_t>> list;
+        for (const auto& kv : node.balances) {
+            if (kv.second > 0 && isValidQXAddress(kv.first)) list.push_back(kv);
+        }
+        std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+
+        uint64_t nextReward = calculateBlockReward(node.totalEmittedSupply);
+        double supplyPct = (node.totalEmittedSupply / (double)INITIAL_SUPPLY_CAP) * 100.0;
+
+        std::stringstream ss;
+        ss << "{\"nextRewardQXC\":" << std::fixed << std::setprecision(4) << (nextReward / (double)QUANTS_PER_QXC)
+           << ",\"supplyProgressPct\":" << std::fixed << std::setprecision(4) << supplyPct
+           << ",\"holders\":[";
+        size_t limit = std::min<size_t>(10, list.size());
+        for (size_t i = 0; i < limit; ++i) {
+            ss << "{\"address\":\"" << list[i].first << "\",\"balanceQXC\":"
+               << std::fixed << std::setprecision(4) << (list[i].second / (double)QUANTS_PER_QXC) << "}"
+               << (i + 1 < limit ? "," : "");
+        }
+        ss << "]}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    rpc.Get("/rpc/address_details", [](const httplib::Request& req, httplib::Response& res) {
+        std::string addr = req.has_param("address") ? req.get_param_value("address") : "";
+        std::lock_guard<std::mutex> lock(node.mtx);
+        uint64_t balQuants = node.balances[addr];
+        uint64_t nextNonce = node.nonces.count(addr) ? node.nonces[addr] : 1;
+
+        std::stringstream ss;
+        ss << "{\"address\":\"" << addr << "\""
+           << ",\"balanceQXC\":" << std::fixed << std::setprecision(4) << (balQuants / (double)QUANTS_PER_QXC)
+           << ",\"nonce\":" << nextNonce
+           << ",\"events\":[";
+
+        bool first = true;
+        size_t count = 0;
+        for (size_t i = node.chain.size(); i > 1 && count < 40; --i) {
+            const Block& b = node.chain[i - 1];
+            for (const auto& tx : b.transactions) {
+                if (tx.from == addr || tx.to == addr) {
+                    if (!first) ss << ",";
+                    first = false; count++;
+                    ss << "{\"type\":\"" << (tx.from == addr ? "out" : "in") << "\""
+                       << ",\"amountQXC\":" << std::fixed << std::setprecision(4) << (tx.amountQuants / (double)QUANTS_PER_QXC)
+                       << ",\"counterparty\":\"" << (tx.from == addr ? tx.to : tx.from) << "\""
+                       << ",\"hash\":\"" << tx.getHash() << "\",\"block\":" << b.height << "}";
+                }
+            }
+            if (b.minerAddress == addr && b.rewardQuants > 0 && count < 40) {
+                if (!first) ss << ",";
+                first = false; count++;
+                ss << "{\"type\":\"mine\",\"amountQXC\":" << std::fixed << std::setprecision(4) << (b.rewardQuants / (double)QUANTS_PER_QXC)
+                   << ",\"counterparty\":\"Block #" << b.height << " Reward\",\"hash\":\"" << b.hash << "\",\"block\":" << b.height << "}";
+            }
+        }
+        ss << "]}";
+        res.set_content(ss.str(), "application/json");
+    });
+
     rpc.Get("/rpc/balance", [](const httplib::Request& req, httplib::Response& res) {
         std::string addr = req.has_param("address") ? req.get_param_value("address") : "";
         std::lock_guard<std::mutex> lock(node.mtx);
@@ -988,6 +1097,20 @@ int main(int argc, char* argv[]) {
 
         {
             std::lock_guard<std::mutex> lock(node.mtx);
+            uint64_t expectedNonce = node.nonces.count(tx.from) ? node.nonces[tx.from] : 1;
+            for (const auto& m : node.mempool) {
+                if (m.from == tx.from && m.nonce >= expectedNonce) expectedNonce = m.nonce + 1;
+                if (m.getHash() == tx.getHash()) {
+                    res.status = 400;
+                    res.set_content("{\"error\":\"Duplicate transaction already in mempool.\"}", "application/json");
+                    return;
+                }
+            }
+            if (tx.nonce != expectedNonce) {
+                res.status = 400;
+                res.set_content("{\"error\":\"Invalid nonce (expected #" + std::to_string(expectedNonce) + ").\"}", "application/json");
+                return;
+            }
             if (node.balances[tx.from] < (tx.amountQuants + MIN_TX_FEE_QUANTS)) {
                 res.status = 400;
                 res.set_content("{\"error\":\"Insufficient QXC balance.\"}", "application/json");
@@ -1074,7 +1197,7 @@ int main(int argc, char* argv[]) {
         {
             std::lock_guard<std::mutex> lock(node.mtx);
             const Block& tip = node.chain.back();
-            if (incoming.height == tip.height + 1 && validateBlock(incoming, tip)) {
+            if (incoming.height == tip.height + 1 && validateBlock(incoming, tip, node.totalEmittedSupply)) {
                 node.chain.push_back(incoming);
                 node.mempool.clear();
                 rebuildStateFromChain();
@@ -1155,6 +1278,9 @@ int main(int argc, char* argv[]) {
     OQS_destroy();
     return 0;
 }
+
+
+
 
 
 
