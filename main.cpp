@@ -438,7 +438,7 @@ Block parseBlockJson(const std::string& json) {
 }
 
 // Validates PoW hash, link to previous block, and ML-DSA-65 signatures
-bool validateBlock(const Block& b, const Block& prevBlock, uint64_t priorEmittedSupply = 0) {
+bool validateBlock(const Block& b, const Block& prevBlock, uint64_t priorEmittedSupply) {
     if (b.height != prevBlock.height + 1) return false;
     if (b.prevHash != prevBlock.hash) return false;
 
@@ -1278,6 +1278,7 @@ int main(int argc, char* argv[]) {
     OQS_destroy();
     return 0;
 }
+
 
 
 
