@@ -482,10 +482,10 @@ void syncWithPeers() {
 }
 
 
-void minerWorker() {
-    uint64_t nonce = 0;
-    uint64_t hashesThisSecond = 0;
-    auto lastRateTime = std::chrono::steady_clock::now();
+std::atomic<uint64_t> globalHashCounter{0};
+
+void minerWorker(uint32_t threadId, uint32_t totalThreads) {
+    uint64_t nonce = threadId; // Jeder Thread startet bei seiner eigenen ID
 
     while (node.miningActive.load()) {
         Block candidate;
@@ -502,14 +502,7 @@ void minerWorker() {
 
         std::string header = candidate.buildHeader();
         std::string powHash = memoryHardPoWHash(header, nonce);
-        hashesThisSecond++;
-
-        auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::seconds>(now - lastRateTime).count() >= 1) {
-            node.hashrate = hashesThisSecond;
-            hashesThisSecond = 0;
-            lastRateTime = now;
-        }
+        globalHashCounter++;
 
         std::string target(candidate.difficulty, '0');
         if (powHash.substr(0, candidate.difficulty) == target) {
@@ -523,48 +516,42 @@ void minerWorker() {
                     candidate.nonce = nonce;
                     candidate.hash = powHash;
 
-                    uint64_t actualTime = candidate.timestamp - node.chain.back().timestamp;
-                    if (actualTime < (TARGET_BLOCK_TIME / 2) && node.currentDifficulty < 6) {
-                        node.currentDifficulty++;
-                    } else if (actualTime > (TARGET_BLOCK_TIME * 2) && node.currentDifficulty > 1) {
-                        node.currentDifficulty--;
-                    }
-
                     node.chain.push_back(candidate);
                     node.mempool.clear();
                     rebuildStateFromChain();
 
                     if (node.chain.size() >= 2) {
-                    uint64_t actualTime = node.chain.back().timestamp - node.chain[node.chain.size() - 2].timestamp;
+                        uint64_t actualTime = node.chain.back().timestamp - node.chain[node.chain.size() - 2].timestamp;
                         if (actualTime < (TARGET_BLOCK_TIME / 2) && node.currentDifficulty < 6) {
                             node.currentDifficulty++;
-                             } else if (actualTime > (TARGET_BLOCK_TIME * 2) && node.currentDifficulty > 1) {
-                                node.currentDifficulty--;
-                            }
+                        } else if (actualTime > (TARGET_BLOCK_TIME * 2) && node.currentDifficulty > 1) {
+                            node.currentDifficulty--;
+                        }
                     }
-                    
                     saveChainToDisk();
 
                     blockJson = candidate.toJson();
                     broadcast = true;
 
-                    std::cout << "[BLOCK #" << candidate.height << "] Mined! Reward: +"
-                              << std::fixed << std::setprecision(2) << (candidate.rewardQuants / (double)QUANTS_PER_QXC)
+                    std::cout << "[BLOCK #" << candidate.height << "] Mined by Thread #" << threadId
+                              << "! Reward: +" << std::fixed << std::setprecision(2)
+                              << (candidate.rewardQuants / (double)QUANTS_PER_QXC)
                               << " QXC | Hash: " << powHash.substr(0, 16)
                               << "... | Diff: " << candidate.difficulty
                               << " | Rate: " << node.hashrate.load() << " H/s\n";
-                    nonce = 0;
                 }
             }
 
             if (broadcast) {
                 broadcastToPeers("/p2p/receive_block", blockJson);
             }
+            nonce = threadId;
         } else {
-            nonce++;
+            nonce += totalThreads; // Springt zum nächsten eigenen Such-Slot
         }
     }
 }
+
 void printUsage(const char* progName) {
     std::cout << "Usage: " << progName << " [OPTIONS]\n\n"
               << "Modes:\n"
@@ -600,6 +587,13 @@ int main(int argc, char* argv[]) {
         } else if (arg == "-b" || arg == "--bind") {
             if (i + 1 >= argc) { std::cerr << "[ERROR] Missing IP after " << arg << "\n"; return 1; }
             bindHost = argv[++i];
+        } else if (arg == "-t" || arg == "--threads") {
+            if (i + 1 >= argc) { std::cerr << "[ERROR] Missing thread count after " << arg << "\n"; return 1; }
+            int t = std::stoi(argv[++i]);
+            unsigned int maxHw = std::thread::hardware_concurrency();
+            if (t < 1) t = 1;
+            if (maxHw > 0 && (unsigned int)t > maxHw) t = maxHw;
+            minerThreads = static_cast<uint32_t>(t);
          // =====================================================================
         // STELLE 2: IN DER FOR-SCHLEIFE (Flag -d / --data-dir abfangen)
         // =====================================================================
@@ -844,9 +838,20 @@ int main(int argc, char* argv[]) {
 
     if (minerFlagProvided) {
         node.miningActive = true;
-        std::thread minerThread(minerWorker);
-        minerThread.detach();
-        std::cout << "[MINER] CPU Miner ACTIVE -> Rewards to: " << node.minerRewardAddress << "\n\n";
+
+        // Hintergrund-Thread berechnet jede Sekunde die Gesamt-Hashrate aller Kerne
+        std::thread([]() {
+            while (node.miningActive.load()) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                node.hashrate = globalHashCounter.exchange(0);
+            }
+        }).detach();
+
+        for (uint32_t t = 0; t < minerThreads; ++t) {
+            std::thread(minerWorker, t, minerThreads).detach();
+        }
+        std::cout << "[MINER] CPU Miner ACTIVE (" << minerThreads << " thread(s)) -> Rewards to: "
+                  << node.minerRewardAddress << "\n\n";
     } else {
         std::cout << "[MINER] Disabled (Node-Only mode). Pass -m <QX...> to mine.\n\n";
     }
