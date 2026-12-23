@@ -672,6 +672,138 @@ int main(int argc, char* argv[]) {
     });
     rpc.Options(".*", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
 
+        // === EMBEDDED WEB BLOCK EXPLORER (http://<node-ip>:19947/) ===
+    rpc.Get("/", [](const httplib::Request&, httplib::Response& res) {
+        const std::string html = R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>QuantumVault Explorer — QXC Network</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
+    body { background: #09090b; color: #f4f4f5; padding: 24px; max-width: 1100px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 20px; border-bottom: 1px solid #27272a; margin-bottom: 24px; flex-wrap: wrap; gap: 12px; }
+    .brand { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #34d399; box-shadow: 0 0 10px #34d399; }
+    .badge { font-size: 11px; padding: 4px 10px; border-radius: 999px; background: rgba(99,102,241,0.18); color: #a5b4fc; border: 1px solid rgba(99,102,241,0.35); font-family: monospace; }
+    .search-bar { display: flex; gap: 8px; margin-bottom: 24px; }
+    input { flex: 1; padding: 12px 14px; border-radius: 12px; background: #18181b; border: 1px solid #27272a; color: #fff; font-family: monospace; font-size: 13px; outline: none; }
+    input:focus { border-color: #6366f1; }
+    button { padding: 12px 20px; border-radius: 12px; border: none; background: #4f46e5; color: #fff; font-weight: 600; cursor: pointer; }
+    button:hover { background: #6366f1; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 24px; }
+    .stat-card { background: #18181b; border: 1px solid #27272a; border-radius: 16px; padding: 16px; }
+    .stat-label { font-size: 11px; color: #a1a1aa; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px; }
+    .stat-val { font-size: 22px; font-weight: 700; font-family: monospace; color: #e4e4e7; }
+    .search-result { background: rgba(79,70,229,0.12); border: 1px solid rgba(99,102,241,0.35); border-radius: 16px; padding: 16px; margin-bottom: 24px; display: none; }
+    h2 { font-size: 15px; color: #a1a1aa; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 12px; }
+    .block-card { background: #18181b; border: 1px solid #27272a; border-radius: 16px; padding: 16px; margin-bottom: 12px; }
+    .block-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; flex-wrap: wrap; gap: 8px; }
+    .block-height { font-size: 16px; font-weight: 700; color: #818cf8; font-family: monospace; }
+    .meta-row { font-size: 12px; color: #a1a1aa; font-family: monospace; margin-bottom: 4px; word-break: break-all; }
+    .tx-box { margin-top: 10px; padding-top: 10px; border-top: 1px solid #27272a; }
+    .tx-pill { background: #09090b; border: 1px solid #27272a; border-radius: 10px; padding: 10px; margin-top: 6px; font-family: monospace; font-size: 11px; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="dot"></span>QUANTUM<span style="color:#818cf8;">VAULT</span> EXPLORER</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <span class="badge">ML-DSA-65</span>
+      <span class="badge">BLAKE3 PoW</span>
+      <span class="badge" id="netMode">Syncing...</span>
+    </div>
+  </header>
+
+  <div class="search-bar">
+    <input id="addrInput" type="text" placeholder="Inspect QX... wallet address (balance & nonce)">
+    <button onclick="lookupAddress()">Search Address</button>
+  </div>
+
+  <div id="addrResult" class="search-result"></div>
+
+  <div class="stats-grid">
+    <div class="stat-card"><div class="stat-label">Block Height</div><div class="stat-val" id="stHeight">-</div></div>
+    <div class="stat-card"><div class="stat-label">Total Supply</div><div class="stat-val" id="stSupply">-</div></div>
+    <div class="stat-card"><div class="stat-label">Hashrate</div><div class="stat-val" id="stRate">-</div></div>
+    <div class="stat-card"><div class="stat-label">Difficulty</div><div class="stat-val" id="stDiff">-</div></div>
+    <div class="stat-card"><div class="stat-label">P2P Peers</div><div class="stat-val" id="stPeers">-</div></div>
+    <div class="stat-card"><div class="stat-label">Mempool TXs</div><div class="stat-val" id="stMempool">-</div></div>
+  </div>
+
+  <h2>Latest Blocks (Newest First)</h2>
+  <div id="blocksList">Loading blockchain...</div>
+
+  <script>
+    async function lookupAddress() {
+      const addr = document.getElementById('addrInput').value.trim();
+      const box = document.getElementById('addrResult');
+      if (!addr.startsWith('QX') || addr.length !== 42) {
+        box.style.display = 'block';
+        box.innerHTML = '<span style="color:#fb7185;">Invalid QX address format (expected 42 characters starting with QX).</span>';
+        return;
+      }
+      const res = await fetch('/rpc/balance?address=' + encodeURIComponent(addr));
+      const data = await res.json();
+      box.style.display = 'block';
+      box.innerHTML = `
+        <div style="font-size:12px;color:#a5b4fc;margin-bottom:4px;">ADDRESS OVERVIEW</div>
+        <div style="font-family:monospace;font-size:13px;word-break:break-all;margin-bottom:8px;">${data.address}</div>
+        <div style="font-size:18px;font-weight:700;font-family:monospace;color:#34d399;">Balance: ${Number(data.balanceQXC).toFixed(4)} QXC <span style="color:#a1a1aa;font-size:13px;">(Next Nonce: #${data.nonce})</span></div>
+      `;
+    }
+
+    async function loadExplorer() {
+      try {
+        const [stRes, chRes] = await Promise.all([fetch('/rpc/status'), fetch('/p2p/chain')]);
+        const st = await stRes.json();
+        const chain = await chRes.json();
+
+        document.getElementById('netMode').innerText = `${st.network} (${st.mode})`;
+        document.getElementById('stHeight').innerText = `#${st.height}`;
+        document.getElementById('stSupply').innerText = `${Number(st.totalSupplyQXC).toFixed(0)} QXC`;
+        document.getElementById('stRate').innerText = `${st.hashrate} H/s`;
+        document.getElementById('stDiff').innerText = st.difficulty;
+        document.getElementById('stPeers').innerText = st.peers;
+        document.getElementById('stMempool').innerText = st.mempoolSize;
+
+        const recent = chain.slice().reverse().slice(0, 25);
+        document.getElementById('blocksList').innerHTML = recent.map(b => {
+          const dateStr = new Date(b.timestamp * 1000).toLocaleString();
+          const rewardQxc = (b.rewardQuants / 100000000).toFixed(2);
+          const txsHtml = b.transactions && b.transactions.length > 0
+            ? `<div class="tx-box"><div style="font-size:11px;color:#34d399;font-weight:600;">${b.transactions.length} Verified Post-Quantum Transaction(s)</div>` +
+              b.transactions.map(tx => `<div class="tx-pill">From: ${tx.from}<br>To: &nbsp;&nbsp;${tx.to}<br>Amount: <strong>${(tx.amountQuants / 100000000).toFixed(4)} QXC</strong> (+ 0.001 QXC Fee) | Nonce #${tx.nonce}</div>`).join('') +
+              `</div>`
+            : '';
+
+          return `
+            <div class="block-card">
+              <div class="block-top">
+                <span class="block-height">Block #${b.height}</span>
+                <span style="font-size:12px;color:#a1a1aa;">${dateStr} • Reward: <strong style="color:#34d399;">+${rewardQxc} QXC</strong> • Diff: ${b.difficulty}</span>
+              </div>
+              <div class="meta-row">BLAKE3 Hash: <span style="color:#e4e4e7;">${b.hash}</span></div>
+              <div class="meta-row">Prev Hash: &nbsp;&nbsp;${b.prevHash}</div>
+              <div class="meta-row">Miner: &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;${b.minerAddress}</div>
+              ${txsHtml}
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        document.getElementById('netMode').innerText = 'Offline';
+      }
+    }
+
+    loadExplorer();
+    setInterval(loadExplorer, 5000);
+  </script>
+</body>
+</html>)HTML";
+        res.set_content(html, "text/html");
+    });
+
     // === WALLET RPC ENDPOINTS ===
     rpc.Get("/rpc/status", [rpcPort](const httplib::Request&, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(node.mtx);
@@ -877,4 +1009,5 @@ int main(int argc, char* argv[]) {
     OQS_destroy();
     return 0;
 }
+
 
