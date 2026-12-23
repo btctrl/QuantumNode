@@ -1,3 +1,4 @@
+#include "blake3.h"
 #include "httplib.h"
 #include <iostream>
 #include <vector>
@@ -77,6 +78,20 @@ std::string sha3_256_hex(const std::string& input) {
     return toHex(b.data(), b.size());
 }
 
+std::vector<uint8_t> blake3_256_bytes(const void* data, size_t len) {
+    std::vector<uint8_t> out(BLAKE3_OUT_LEN); // 32 bytes (256-bit)
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    blake3_hasher_update(&hasher, data, len);
+    blake3_hasher_finalize(&hasher, out.data(), BLAKE3_OUT_LEN);
+    return out;
+}
+
+std::string blake3_256_hex(const std::string& input) {
+    auto b = blake3_256_bytes(input.data(), input.size());
+    return toHex(b.data(), b.size());
+}
+
 uint64_t calculateBlockReward(uint64_t currentEmittedSupply) {
     if (currentEmittedSupply >= INITIAL_SUPPLY_CAP) return TAIL_EMISSION;
     uint64_t remaining = INITIAL_SUPPLY_CAP - currentEmittedSupply;
@@ -95,7 +110,7 @@ bool isValidQXAddress(const std::string& addr) {
 }
 std::string memoryHardPoWHash(const std::string& blockHeader, uint64_t nonce) {
     std::string seedInput = blockHeader + "|" + std::to_string(nonce);
-    auto seed = sha3_256_bytes(seedInput.data(), seedInput.size());
+    auto seed = blake3_256_bytes(seedInput.data(), seedInput.size());
 
     const size_t numWords = SCRATCHPAD_SIZE / sizeof(uint64_t);
     std::vector<uint64_t> scratchpad(numWords);
@@ -119,7 +134,7 @@ std::string memoryHardPoWHash(const std::string& blockHeader, uint64_t nonce) {
         scratchpad[idx] = state + step;
     }
 
-    auto finalHash = sha3_256_bytes(&state, sizeof(state));
+    auto finalHash = blake3_256_bytes(&state, sizeof(state));
     return toHex(finalHash.data(), finalHash.size());
 }
 
@@ -166,6 +181,27 @@ bool verifyPostQuantumTransaction(const Transaction& tx) {
     return status == OQS_SUCCESS;
 }
 
+std::string computeMerkleRoot(const std::vector<Transaction>& txs) {
+    if (txs.empty()) {
+        return blake3_256_hex("EMPTY_MERKLE_TREE");
+    }
+    std::vector<std::string> layer;
+    for (const auto& tx : txs) {
+        layer.push_back(blake3_256_hex(tx.toJson()));
+    }
+    while (layer.size() > 1) {
+        if (layer.size() % 2 != 0) {
+            layer.push_back(layer.back()); // Duplicate last hash if odd count
+        }
+        std::vector<std::string> nextLayer;
+        for (size_t i = 0; i < layer.size(); i += 2) {
+            nextLayer.push_back(blake3_256_hex(layer[i] + layer[i + 1]));
+        }
+        layer = std::move(nextLayer);
+    }
+    return layer[0];
+}
+
 struct Block {
     uint64_t height;
     uint64_t timestamp;
@@ -178,8 +214,9 @@ struct Block {
     std::vector<Transaction> transactions;
 
     std::string buildHeader() const {
-        return std::to_string(height) + "|" + prevHash + "|" + minerAddress + "|" + std::to_string(transactions.size());
+        return std::to_string(height) + "|" + prevHash + "|" + minerAddress + "|" + computeMerkleRoot(transactions);
     }
+
 
     std::string toJson() const {
         std::stringstream ss;
@@ -228,7 +265,7 @@ void initGenesisBlock() {
     genesis.rewardQuants = 0;
     genesis.difficulty = 2;
     genesis.nonce = 0;
-    genesis.hash = sha3_256_hex("QUANTUMVAULT_GENESIS_BLOCK_2026");
+    genesis.hash = blake3_256_hex("QUANTUMVAULT_GENESIS_BLOCK_2026");
     node.chain.push_back(genesis);
 }
 
@@ -561,13 +598,13 @@ int main(int argc, char* argv[]) {
 
     OQS_init();
 
-    if (loadChainFromDisk()) {
-    std::cout << "[STORAGE] Blockchain geladen (" << node.chain.size() << " Bloecke aus " << CHAIN_DB_FILE << ")\n";
-    } else {
+   if (loadChainFromDisk()) {
+    std::cout << "[STORAGE] Loaded blockchain (" << node.chain.size() << " blocks from " << CHAIN_DB_FILE << ")\n";
+} else {
     initGenesisBlock();
     saveChainToDisk();
-    std::cout << "[STORAGE] Neuer Genesis-Block erstellt und in " << CHAIN_DB_FILE << " gespeichert.\n";
-    }
+    std::cout << "[STORAGE] Created new genesis block and saved to " << CHAIN_DB_FILE << "\n";
+}
 
 
     std::cout << "==============================================================\n";
@@ -575,7 +612,7 @@ int main(int argc, char* argv[]) {
     std::cout << "==============================================================\n";
     std::cout << "Mode      : " << (minerFlagProvided ? "FULL NODE + CPU MINER" : "NODE-ONLY (RPC & P2P VALIDATOR)") << "\n";
     std::cout << "Consensus : Memory-Hard PoW | 60s Target | Smooth Decay + Tail\n";
-    std::cout << "Signatures: NIST ML-DSA-65 (Post-Quantum) | SHA3-256          \n";
+    std::cout << "Signatures: NIST ML-DSA-65 (Post-Quantum) | BLAKE3 | SHA3-256          \n";
     std::cout << "--------------------------------------------------------------\n";
 
     httplib::Server rpc;
