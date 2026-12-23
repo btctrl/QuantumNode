@@ -15,6 +15,7 @@
 #include <chrono>
 #include <fstream>
 #include <filesystem>
+#include <csignal>
 #include <oqs/oqs.h>
 #include <openssl/evp.h>
 
@@ -256,6 +257,34 @@ struct Block {
 Block parseBlockJson(const std::string& json);
 bool validateBlock(const Block& b, const Block& prevBlock);
 
+// === PRODUCTION LOGGER & PEER PERSISTENCE ===
+enum class LogLevel { DEBUG = 0, INFO = 1, WARN = 2, ERR = 3 };
+LogLevel CURRENT_LOG_LEVEL = LogLevel::INFO;
+std::string LOG_FILE_PATH = "node.log";
+std::string PEERS_DB_PATH = "peers.dat";
+std::mutex logMtx;
+std::atomic<bool> nodeRunning{true};
+
+void logMsg(LogLevel level, const std::string& tag, const std::string& msg) {
+    if (level < CURRENT_LOG_LEVEL) return;
+    std::lock_guard<std::mutex> lock(logMtx);
+
+    std::time_t now = std::time(nullptr);
+    char timeBuf[32];
+    std::strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+
+    const char* lvlStr = (level == LogLevel::DEBUG) ? "DEBUG" :
+                         (level == LogLevel::INFO)  ? "INFO " :
+                         (level == LogLevel::WARN)  ? "WARN " : "ERROR";
+
+    std::string formatted = "[" + std::string(timeBuf) + "] [" + lvlStr + "] [" + tag + "] " + msg;
+    if (level == LogLevel::ERR) std::cerr << formatted << "\n";
+    else std::cout << formatted << "\n";
+
+    std::ofstream logOut(LOG_FILE_PATH, std::ios::app);
+    if (logOut) logOut << formatted << "\n";
+}
+
 struct BlockchainState {
     std::mutex mtx;
     std::vector<Block> chain;
@@ -315,6 +344,30 @@ void saveChainToDisk() {
     if (!out) return;
     for (const auto& b : node.chain) {
         out << b.toJson() << "\n";
+    }
+}
+
+void savePeersToDisk() {
+    std::ofstream out(PEERS_DB_PATH, std::ios::trunc);
+    if (!out) return;
+    for (const auto& p : node.peers) {
+        if (!p.empty() && p != node.selfEndpoint) out << p << "\n";
+    }
+}
+
+void loadPeersFromDisk() {
+    std::ifstream in(PEERS_DB_PATH);
+    if (!in) return;
+    std::string line;
+    size_t count = 0;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty() && line != node.selfEndpoint) {
+            if (node.peers.insert(line).second) count++;
+        }
+    }
+    if (count > 0) {
+        logMsg(LogLevel::INFO, "P2P", "Loaded " + std::to_string(count) + " known peer(s) from " + PEERS_DB_PATH);
     }
 }
 
@@ -451,6 +504,7 @@ void syncWithPeers() {
                 if (!discovered.empty() && discovered != node.selfEndpoint && discovered.find(':') != std::string::npos) {
                     std::lock_guard<std::mutex> lock(node.mtx);
                     if (node.peers.insert(discovered).second) {
+                        savePeersToDisk();
                         std::cout << "[P2P MESH] Discovered new peer via Peer-Exchange: " << discovered << "\n";
                     }
                 }
@@ -589,7 +643,9 @@ void printUsage(const char* progName) {
               << "  -d, --data-dir <PATH>         Directory to store chain.dat (default: current folder)\n"
               << "  -b, --bind <IP>               Bind RPC/P2P interface (default: 127.0.0.1, use 0.0.0.0 for LAN/WAN)\n"
               << "  -p, --port <PORT>             Set RPC/P2P port (default: " << QUANTUMVAULT_RPC_PORT << ")\n"
-              << "      --peer <IP:PORT>          Connect to an existing peer node (can be used multiple times)\n"
+              << "
+      --seed <IP:PORT>          Alias for --peer (saved permanently to peers.dat)      --peer <IP:PORT>
+      --log-level <LEVEL>       Set log verbosity: debug, info, warn, error (default: info)          Connect to an existing peer node (can be used multiple times)\n"
               << "      --public-ip <IP:PORT>     Announce your reachable IP:PORT to peers\n"
               << "  -h, --help                    Show this help message\n\n"
               << "Examples:\n"
@@ -633,6 +689,16 @@ int main(int argc, char* argv[]) {
         } else if (arg == "-p" || arg == "--port") {
             if (i + 1 >= argc) { std::cerr << "[ERROR] Missing port after " << arg << "\n"; return 1; }
             rpcPort = static_cast<uint16_t>(std::stoi(argv[++i]));
+                } else if (arg == "--seed") {
+            if (i + 1 >= argc) { std::cerr << "[ERROR] Missing IP:PORT after --seed\n"; return 1; }
+            node.peers.insert(argv[++i]);
+        } else if (arg == "--log-level") {
+            if (i + 1 >= argc) { std::cerr << "[ERROR] Missing level after --log-level\n"; return 1; }
+            std::string lvl = argv[++i];
+            if (lvl == "debug") CURRENT_LOG_LEVEL = LogLevel::DEBUG;
+            else if (lvl == "info") CURRENT_LOG_LEVEL = LogLevel::INFO;
+            else if (lvl == "warn") CURRENT_LOG_LEVEL = LogLevel::WARN;
+            else if (lvl == "error") CURRENT_LOG_LEVEL = LogLevel::ERR;
         } else if (arg == "--peer") {
             if (i + 1 >= argc) { std::cerr << "[ERROR] Missing IP:PORT after --peer\n"; return 1; }
             node.peers.insert(argv[++i]);
@@ -655,7 +721,11 @@ int main(int argc, char* argv[]) {
     if (!std::filesystem::exists(dirPath)) {
         std::filesystem::create_directories(dirPath);
     }
-    CHAIN_DB_PATH = (dirPath / "chain.dat").string();
+        CHAIN_DB_PATH = (dirPath / "chain.dat").string();
+    LOG_FILE_PATH = (dirPath / "node.log").string();
+    PEERS_DB_PATH = (dirPath / "peers.dat").string();
+    loadPeersFromDisk();
+    if (!node.peers.empty()) savePeersToDisk();
 
     OQS_init();
 
@@ -938,6 +1008,7 @@ int main(int argc, char* argv[]) {
         if (!peer.empty()) {
             std::lock_guard<std::mutex> lock(node.mtx);
             if (node.peers.insert(peer).second) {
+                savePeersToDisk();
                 std::cout << "[P2P] New peer connected: " << peer << "\n";
             }
         }
@@ -1059,11 +1130,34 @@ int main(int argc, char* argv[]) {
         std::cout << "[MINER] Disabled (Node-Only mode). Pass -m <QX...> to mine.\n\n";
     }
 
+        std::signal(SIGINT, [](int) {
+        logMsg(LogLevel::WARN, "SYSTEM", "Shutdown signal (SIGINT) received. Saving state...");
+        node.miningActive = false;
+        nodeRunning = false;
+        std::lock_guard<std::mutex> lock(node.mtx);
+        saveChainToDisk();
+        savePeersToDisk();
+        logMsg(LogLevel::INFO, "SYSTEM", "Clean shutdown complete.");
+        std::exit(0);
+    });
+    std::signal(SIGTERM, [](int) {
+        logMsg(LogLevel::WARN, "SYSTEM", "Termination signal (SIGTERM) received. Saving state...");
+        node.miningActive = false;
+        nodeRunning = false;
+        std::lock_guard<std::mutex> lock(node.mtx);
+        saveChainToDisk();
+        savePeersToDisk();
+        logMsg(LogLevel::INFO, "SYSTEM", "Clean shutdown complete.");
+        std::exit(0);
+    });
+
+    logMsg(LogLevel::INFO, "RPC/P2P", "Node daemon started on http://" + bindHost + ":" + std::to_string(rpcPort) + " (Log: " + LOG_FILE_PATH + ")");
     rpc.listen(bindHost, rpcPort);
 
     OQS_destroy();
     return 0;
 }
+
 
 
 
