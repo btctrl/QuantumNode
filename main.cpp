@@ -487,8 +487,9 @@ std::atomic<uint64_t> globalHashCounter{0};
 void minerWorker(uint32_t threadId, uint32_t totalThreads) {
     uint64_t nonce = threadId; // Jeder Thread startet bei seiner eigenen ID
 
-    while (node.miningActive.load()) {
+        while (node.miningActive.load()) {
         Block candidate;
+        size_t initialMempoolSize = 0;
         {
             std::lock_guard<std::mutex> lock(node.mtx);
             const Block& tip = node.chain.back();
@@ -497,57 +498,68 @@ void minerWorker(uint32_t threadId, uint32_t totalThreads) {
             candidate.minerAddress = node.minerRewardAddress;
             candidate.difficulty = node.currentDifficulty;
             candidate.transactions = node.mempool;
+            initialMempoolSize = node.mempool.size();
             candidate.rewardQuants = calculateBlockReward(node.totalEmittedSupply);
         }
 
         std::string header = candidate.buildHeader();
-        std::string powHash = memoryHardPoWHash(header, nonce);
-        globalHashCounter++;
 
-        std::string target(candidate.difficulty, '0');
-        if (powHash.substr(0, candidate.difficulty) == target) {
-            bool broadcast = false;
-            std::string blockJson;
+        // Innere Such-Schleife: Bricht sofort ab, falls ein neuer Block oder eine neue TX eintrifft!
+        while (node.miningActive.load()) {
+            // Prüfen, ob eine neue TX im Mempool liegt oder ein Peer schon einen Block gefunden hat
+            if (node.mempool.size() != initialMempoolSize || node.chain.back().height + 1 != candidate.height) {
+                break; 
+            }
 
-            {
-                std::lock_guard<std::mutex> lock(node.mtx);
-                if (node.chain.back().height + 1 == candidate.height) {
-                    candidate.timestamp = static_cast<uint64_t>(std::time(nullptr));
-                    candidate.nonce = nonce;
-                    candidate.hash = powHash;
+            std::string powHash = memoryHardPoWHash(header, nonce);
+            globalHashCounter++;
 
-                    node.chain.push_back(candidate);
-                    node.mempool.clear();
-                    rebuildStateFromChain();
+            std::string target(candidate.difficulty, '0');
+            if (powHash.substr(0, candidate.difficulty) == target) {
+                bool broadcast = false;
+                std::string blockJson;
 
-                    if (node.chain.size() >= 2) {
-                        uint64_t actualTime = node.chain.back().timestamp - node.chain[node.chain.size() - 2].timestamp;
-                        if (actualTime < (TARGET_BLOCK_TIME / 2) && node.currentDifficulty < 6) {
-                            node.currentDifficulty++;
-                        } else if (actualTime > (TARGET_BLOCK_TIME * 2) && node.currentDifficulty > 1) {
-                            node.currentDifficulty--;
+                {
+                    std::lock_guard<std::mutex> lock(node.mtx);
+                    if (node.chain.back().height + 1 == candidate.height) {
+                        candidate.timestamp = static_cast<uint64_t>(std::time(nullptr));
+                        candidate.nonce = nonce;
+                        candidate.hash = powHash;
+
+                        node.chain.push_back(candidate);
+                        node.mempool.clear();
+                        rebuildStateFromChain();
+
+                        if (node.chain.size() >= 2) {
+                            uint64_t actualTime = node.chain.back().timestamp - node.chain[node.chain.size() - 2].timestamp;
+                            if (actualTime < (TARGET_BLOCK_TIME / 2) && node.currentDifficulty < 6) {
+                                node.currentDifficulty++;
+                            } else if (actualTime > (TARGET_BLOCK_TIME * 2) && node.currentDifficulty > 1) {
+                                node.currentDifficulty--;
+                            }
                         }
+                        saveChainToDisk();
+
+                        blockJson = candidate.toJson();
+                        broadcast = true;
+
+                        std::cout << "[BLOCK #" << candidate.height << "] Mined by Thread #" << threadId
+                                  << "! TXs: " << candidate.transactions.size()
+                                  << " | Reward: +" << std::fixed << std::setprecision(2)
+                                  << (candidate.rewardQuants / (double)QUANTS_PER_QXC)
+                                  << " QXC | Hash: " << powHash.substr(0, 16)
+                                  << "... | Diff: " << candidate.difficulty << "\n";
                     }
-                    saveChainToDisk();
-
-                    blockJson = candidate.toJson();
-                    broadcast = true;
-
-                    std::cout << "[BLOCK #" << candidate.height << "] Mined by Thread #" << threadId
-                              << "! Reward: +" << std::fixed << std::setprecision(2)
-                              << (candidate.rewardQuants / (double)QUANTS_PER_QXC)
-                              << " QXC | Hash: " << powHash.substr(0, 16)
-                              << "... | Diff: " << candidate.difficulty
-                              << " | Rate: " << node.hashrate.load() << " H/s\n";
                 }
-            }
 
-            if (broadcast) {
-                broadcastToPeers("/p2p/receive_block", blockJson);
+                if (broadcast) {
+                    broadcastToPeers("/p2p/receive_block", blockJson);
+                }
+                nonce = threadId;
+                break;
+            } else {
+                nonce += totalThreads;
             }
-            nonce = threadId;
-        } else {
-            nonce += totalThreads; // Springt zum nächsten eigenen Such-Slot
         }
     }
 }
