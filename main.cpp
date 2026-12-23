@@ -102,6 +102,14 @@ uint64_t calculateBlockReward(uint64_t currentEmittedSupply) {
     return (reward < TAIL_EMISSION) ? TAIL_EMISSION : reward;
 }
 
+// Prüft ob die ersten 64 Bit des BLAKE3-Hashes unter (UINT64_MAX / difficulty) liegen
+bool meetsDifficulty(const std::string& hexHash, uint64_t diff) {
+    if (diff <= 1) return true;
+    uint64_t hashPrefix = std::stoull(hexHash.substr(0, 16), nullptr, 16);
+    uint64_t target = UINT64_MAX / diff;
+    return hashPrefix <= target;
+}
+
 bool isValidQXAddress(const std::string& addr) {
     if (addr.length() != 42 || addr[0] != 'Q' || addr[1] != 'X') return false;
     for (size_t i = 2; i < addr.length(); ++i) {
@@ -215,7 +223,7 @@ struct Block {
     std::string prevHash;
     std::string minerAddress;
     uint64_t rewardQuants;
-    uint32_t difficulty;
+    uint64_t difficulty;
     uint64_t nonce;
     std::string hash;
     std::vector<Transaction> transactions;
@@ -257,7 +265,7 @@ struct BlockchainState {
     std::set<std::string> peers; // Format: "ip:port"
     std::string selfEndpoint;
     uint64_t totalEmittedSupply = 0;
-    uint32_t currentDifficulty = 2;
+    uint64_t currentDifficulty = 15000;
     std::string minerRewardAddress;
     std::atomic<bool> miningActive{false};
     std::atomic<uint64_t> hashrate{0};
@@ -270,7 +278,7 @@ void initGenesisBlock() {
     genesis.prevHash = "0000000000000000000000000000000000000000000000000000000000000000";
     genesis.minerAddress = "QUANTUMVAULT_FAIR_LAUNCH_GENESIS";
     genesis.rewardQuants = 0;
-    genesis.difficulty = 2;
+    genesis.difficulty = 15000;
     genesis.nonce = 0;
     genesis.hash = blake3_256_hex("QUANTUMVAULT_GENESIS_BLOCK_2026");
     node.chain.push_back(genesis);
@@ -379,8 +387,7 @@ Block parseBlockJson(const std::string& json) {
 bool validateBlock(const Block& b, const Block& prevBlock) {
     if (b.height != prevBlock.height + 1) return false;
     if (b.prevHash != prevBlock.hash) return false;
-    std::string target(b.difficulty, '0');
-    if (b.hash.substr(0, b.difficulty) != target) return false;
+    if (!meetsDifficulty(b.hash, b.difficulty)) return false;
     if (memoryHardPoWHash(b.buildHeader(), b.nonce) != b.hash) return false;
 
     for (const auto& tx : b.transactions) {
@@ -522,8 +529,7 @@ void minerWorker(uint32_t threadId, uint32_t totalThreads) {
             std::string powHash = memoryHardPoWHash(header, nonce);
             globalHashCounter++;
 
-            std::string target(candidate.difficulty, '0');
-            if (powHash.substr(0, candidate.difficulty) == target) {
+            if (meetsDifficulty(powHash, candidate.difficulty)) {
                 bool broadcast = false;
                 std::string blockJson;
 
@@ -540,10 +546,12 @@ void minerWorker(uint32_t threadId, uint32_t totalThreads) {
 
                         if (node.chain.size() >= 2) {
                             uint64_t actualTime = node.chain.back().timestamp - node.chain[node.chain.size() - 2].timestamp;
-                            if (actualTime < (TARGET_BLOCK_TIME / 2) && node.currentDifficulty < 6) {
-                                node.currentDifficulty++;
-                            } else if (actualTime > (TARGET_BLOCK_TIME * 2) && node.currentDifficulty > 1) {
-                                node.currentDifficulty--;
+                            if (actualTime < TARGET_BLOCK_TIME) {
+                                uint64_t step = std::max<uint64_t>(1, node.currentDifficulty / 10);
+                                node.currentDifficulty += step; // +10% schwerer
+                            } else if (actualTime > TARGET_BLOCK_TIME && node.currentDifficulty > 100) {
+                                uint64_t step = std::max<uint64_t>(1, node.currentDifficulty / 10);
+                                node.currentDifficulty -= step; // -10% leichter
                             }
                         }
                         saveChainToDisk();
@@ -1056,6 +1064,7 @@ int main(int argc, char* argv[]) {
     OQS_destroy();
     return 0;
 }
+
 
 
 
