@@ -1,4 +1,4 @@
-#include "blake3.h"
+﻿#include "blake3.h"
 #include "httplib.h"
 #include <iostream>
 #include <vector>
@@ -23,7 +23,8 @@ constexpr uint16_t QUANTUMVAULT_RPC_PORT = 19947;                 // 1994 (Shor'
 constexpr uint64_t QUANTS_PER_QXC        = 100000000ULL;          // 8 decimal places
 constexpr uint64_t INITIAL_SUPPLY_CAP    = 100000000ULL * QUANTS_PER_QXC; // 100M QXC
 constexpr uint64_t INITIAL_REWARD        = 64ULL * QUANTS_PER_QXC;// 64 QXC initial reward
-constexpr uint64_t TAIL_EMISSION         = 1ULL * QUANTS_PER_QXC; // 1 QXC permanent tail emission
+constexpr uint64_t TAIL_EMISSION         = 1ULL * QUANTS_PER_QXC;
+constexpr uint64_t MIN_TX_FEE_QUANTS    = 100000ULL;             // 0.001 QXC Flat Fee // 1 QXC permanent tail emission
 constexpr uint64_t TARGET_BLOCK_TIME     = 60;                    // 60s target block time
 constexpr size_t   SCRATCHPAD_SIZE       = 16 * 1024 * 1024;      // 16 MB RAM scratchpad
 
@@ -279,9 +280,11 @@ void rebuildStateFromChain() {
     for (size_t i = 1; i < node.chain.size(); ++i) {
         const Block& b = node.chain[i];
         for (const auto& tx : b.transactions) {
-            if (node.balances[tx.from] >= tx.amountQuants) {
-                node.balances[tx.from] -= tx.amountQuants;
+            uint64_t totalCost = tx.amountQuants + MIN_TX_FEE_QUANTS;
+            if (node.balances[tx.from] >= totalCost) {
+                node.balances[tx.from] -= totalCost;
                 node.balances[tx.to] += tx.amountQuants;
+                node.balances[b.minerAddress] += MIN_TX_FEE_QUANTS;
                 node.nonces[tx.from] = tx.nonce + 1;
             }
         }
@@ -730,7 +733,7 @@ int main(int argc, char* argv[]) {
 
         {
             std::lock_guard<std::mutex> lock(node.mtx);
-            if (node.balances[tx.from] < tx.amountQuants) {
+            if (node.balances[tx.from] < (tx.amountQuants + MIN_TX_FEE_QUANTS)) {
                 res.status = 400;
                 res.set_content("{\"error\":\"Insufficient QXC balance.\"}", "application/json");
                 return;
@@ -800,7 +803,7 @@ int main(int argc, char* argv[]) {
                 return;
             }
         }
-        if (node.balances[tx.from] >= tx.amountQuants) {
+        if (node.balances[tx.from] >= (tx.amountQuants + MIN_TX_FEE_QUANTS)) {
             node.mempool.push_back(tx);
             std::cout << "[P2P MEMPOOL] Received valid TX from peer: " << tx.from.substr(0, 10) << "...\n";
         }
@@ -874,3 +877,4 @@ int main(int argc, char* argv[]) {
     OQS_destroy();
     return 0;
 }
+
