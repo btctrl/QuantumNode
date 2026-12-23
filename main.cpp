@@ -638,19 +638,17 @@ void printUsage(const char* progName) {
     std::cout << "Usage: " << progName << " [OPTIONS]\n\n"
               << "Modes:\n"
               << "  (default)                     Run in Node-Only mode (RPC & P2P validator, 0% mining CPU)\n"
-              << "  -m, --miner-address <QX...>   Enable ASIC-resistant CPU mining to the specified QX address\n\n"
-              << "Network & P2P Options:\n"
-              << "  -d, --data-dir <PATH>         Directory to store chain.dat (default: current folder)\n"
+              << "  -m, --miner-address <QX...>   Enable ASIC-resistant CPU mining to the specified QX address\n"
+              << "  -t, --threads <N>             Number of CPU mining threads (default: 1)\n\n"
+              << "Network, P2P & Storage Options:\n"
               << "  -b, --bind <IP>               Bind RPC/P2P interface (default: 127.0.0.1, use 0.0.0.0 for LAN/WAN)\n"
               << "  -p, --port <PORT>             Set RPC/P2P port (default: " << QUANTUMVAULT_RPC_PORT << ")\n"
-              << "
-      --seed <IP:PORT>          Alias for --peer (saved permanently to peers.dat)      --peer <IP:PORT>
-      --log-level <LEVEL>       Set log verbosity: debug, info, warn, error (default: info)          Connect to an existing peer node (can be used multiple times)\n"
+              << "  -d, --data-dir <PATH>         Directory to store chain.dat, peers.dat & node.log\n"
+              << "      --peer <IP:PORT>          Connect to an existing peer node (can be used multiple times)\n"
+              << "      --seed <IP:PORT>          Alias for --peer (saved permanently to peers.dat)\n"
               << "      --public-ip <IP:PORT>     Announce your reachable IP:PORT to peers\n"
-              << "  -h, --help                    Show this help message\n\n"
-              << "Examples:\n"
-              << "  " << progName << " --bind 0.0.0.0\n"
-              << "  " << progName << " -m QX23241ba586803c1ecead62073a23b2d8d6d8111e --peer 192.168.1.50:19947\n";
+              << "      --log-level <LEVEL>       Set log verbosity: debug, info, warn, error (default: info)\n"
+              << "  -h, --help                    Show this help message\n";
 }
 
 int main(int argc, char* argv[]) {
@@ -1157,6 +1155,7 @@ int main(int argc, char* argv[]) {
     OQS_destroy();
     return 0;
 }
+
 
 
 
