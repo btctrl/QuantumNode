@@ -1,0 +1,770 @@
+#include "httplib.h"
+#include <iostream>
+#include <vector>
+#include <string>
+#include <sstream>
+#include <iomanip>
+#include <ctime>
+#include <cstdint>
+#include <atomic>
+#include <thread>
+#include <mutex>
+#include <map>
+#include <set>
+#include <chrono>
+#include <fstream>
+#include <oqs/oqs.h>
+#include <openssl/evp.h>
+
+// === QUANTUMVAULT CONSENSUS CONSTANTS ===
+constexpr uint16_t QUANTUMVAULT_RPC_PORT = 19947;                 // 1994 (Shor's Algorithm) + 7
+constexpr uint64_t QUANTS_PER_QXC        = 100000000ULL;          // 8 decimal places
+constexpr uint64_t INITIAL_SUPPLY_CAP    = 100000000ULL * QUANTS_PER_QXC; // 100M QXC
+constexpr uint64_t INITIAL_REWARD        = 64ULL * QUANTS_PER_QXC;// 64 QXC initial reward
+constexpr uint64_t TAIL_EMISSION         = 1ULL * QUANTS_PER_QXC; // 1 QXC permanent tail emission
+constexpr uint64_t TARGET_BLOCK_TIME     = 60;                    // 60s target block time
+constexpr size_t   SCRATCHPAD_SIZE       = 16 * 1024 * 1024;      // 16 MB RAM scratchpad
+
+std::string toHex(const uint8_t* data, size_t len) {
+    std::stringstream ss;
+    for (size_t i = 0; i < len; ++i)
+        ss << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(data[i]);
+    return ss.str();
+}
+
+std::vector<uint8_t> fromHex(const std::string& hex) {
+    std::vector<uint8_t> bytes;
+    if (hex.length() % 2 != 0) return bytes;
+    for (size_t i = 0; i < hex.length(); i += 2)
+        bytes.push_back(static_cast<uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+    return bytes;
+}
+
+std::string escapeJson(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else out += c;
+    }
+    return out;
+}
+
+std::string getJsonValue(const std::string& json, const std::string& key) {
+    std::string search = "\"" + key + "\":";
+    size_t pos = json.find(search);
+    if (pos == std::string::npos) return "";
+    pos += search.length();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '"')) pos++;
+    size_t end = json.find_first_of("\",}", pos);
+    return (end == std::string::npos) ? "" : json.substr(pos, end - pos);
+}
+
+std::vector<uint8_t> sha3_256_bytes(const void* data, size_t len) {
+    std::vector<uint8_t> out(32);
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(ctx, EVP_sha3_256(), nullptr);
+    EVP_DigestUpdate(ctx, data, len);
+    unsigned int outLen = 0;
+    EVP_DigestFinal_ex(ctx, out.data(), &outLen);
+    EVP_MD_CTX_free(ctx);
+    return out;
+}
+
+std::string sha3_256_hex(const std::string& input) {
+    auto b = sha3_256_bytes(input.data(), input.size());
+    return toHex(b.data(), b.size());
+}
+
+uint64_t calculateBlockReward(uint64_t currentEmittedSupply) {
+    if (currentEmittedSupply >= INITIAL_SUPPLY_CAP) return TAIL_EMISSION;
+    uint64_t remaining = INITIAL_SUPPLY_CAP - currentEmittedSupply;
+    uint64_t reward = remaining >> 20;
+    if (reward > INITIAL_REWARD) reward = INITIAL_REWARD;
+    return (reward < TAIL_EMISSION) ? TAIL_EMISSION : reward;
+}
+
+bool isValidQXAddress(const std::string& addr) {
+    if (addr.length() != 42 || addr[0] != 'Q' || addr[1] != 'X') return false;
+    for (size_t i = 2; i < addr.length(); ++i) {
+        char c = addr[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+    }
+    return true;
+}
+std::string memoryHardPoWHash(const std::string& blockHeader, uint64_t nonce) {
+    std::string seedInput = blockHeader + "|" + std::to_string(nonce);
+    auto seed = sha3_256_bytes(seedInput.data(), seedInput.size());
+
+    const size_t numWords = SCRATCHPAD_SIZE / sizeof(uint64_t);
+    std::vector<uint64_t> scratchpad(numWords);
+
+    uint64_t state = 0;
+    for (int i = 0; i < 8; ++i) state = (state << 8) | seed[i];
+
+    for (size_t i = 0; i < numWords; ++i) {
+        state ^= (state << 13);
+        state ^= (state >> 7);
+        state ^= (state << 17);
+        state += 0x9E3779B97F4A7C15ULL + i;
+        scratchpad[i] = state;
+    }
+
+    for (int step = 0; step < 4096; ++step) {
+        size_t idx = state % numWords;
+        uint64_t memVal = scratchpad[idx];
+        state ^= memVal;
+        state = (state << 19) | (state >> 45);
+        scratchpad[idx] = state + step;
+    }
+
+    auto finalHash = sha3_256_bytes(&state, sizeof(state));
+    return toHex(finalHash.data(), finalHash.size());
+}
+
+struct Transaction {
+    std::string from;
+    std::string to;
+    uint64_t amountQuants;
+    uint64_t nonce;
+    std::string rawTx;
+    std::string senderPublicKeyHex;
+    std::string signatureHex;
+
+    std::string toJson() const {
+        std::stringstream ss;
+        ss << "{\"from\":\"" << from << "\",\"to\":\"" << to
+           << "\",\"amountQuants\":" << amountQuants
+           << ",\"nonce\":" << nonce
+           << ",\"raw\":\"" << escapeJson(rawTx)
+           << "\",\"senderPublicKey\":\"" << senderPublicKeyHex
+           << "\",\"signature\":\"" << signatureHex << "\"}";
+        return ss.str();
+    }
+};
+
+bool verifyPostQuantumTransaction(const Transaction& tx) {
+    if (!isValidQXAddress(tx.from) || !isValidQXAddress(tx.to)) return false;
+    auto pubKey = fromHex(tx.senderPublicKeyHex);
+    auto sigBytes = fromHex(tx.signatureHex);
+
+    auto pubHash = sha3_256_bytes(pubKey.data(), pubKey.size());
+    if ("QX" + toHex(pubHash.data(), 20) != tx.from) return false;
+
+    OQS_SIG* sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
+    if (!sig || pubKey.size() != sig->length_public_key) {
+        if (sig) OQS_SIG_free(sig);
+        return false;
+    }
+
+    OQS_STATUS status = OQS_SIG_verify(
+        sig, reinterpret_cast<const uint8_t*>(tx.rawTx.data()), tx.rawTx.size(),
+        sigBytes.data(), sigBytes.size(), pubKey.data()
+    );
+    OQS_SIG_free(sig);
+    return status == OQS_SUCCESS;
+}
+
+struct Block {
+    uint64_t height;
+    uint64_t timestamp;
+    std::string prevHash;
+    std::string minerAddress;
+    uint64_t rewardQuants;
+    uint32_t difficulty;
+    uint64_t nonce;
+    std::string hash;
+    std::vector<Transaction> transactions;
+
+    std::string buildHeader() const {
+        return std::to_string(height) + "|" + prevHash + "|" + minerAddress + "|" + std::to_string(transactions.size());
+    }
+
+    std::string toJson() const {
+        std::stringstream ss;
+        ss << "{\"height\":" << height
+           << ",\"timestamp\":" << timestamp
+           << ",\"prevHash\":\"" << prevHash
+           << "\",\"minerAddress\":\"" << minerAddress
+           << "\",\"rewardQuants\":" << rewardQuants
+           << ",\"difficulty\":" << difficulty
+           << ",\"nonce\":" << nonce
+           << ",\"hash\":\"" << hash
+           << "\",\"transactions\":[";
+        for (size_t i = 0; i < transactions.size(); ++i) {
+            ss << transactions[i].toJson() << (i + 1 < transactions.size() ? "," : "");
+        }
+        ss << "]}";
+        return ss.str();
+    }
+};
+
+// Direkt unter struct Block { ... }; einfügen:
+Block parseBlockJson(const std::string& json);
+bool validateBlock(const Block& b, const Block& prevBlock);
+
+struct BlockchainState {
+    std::mutex mtx;
+    std::vector<Block> chain;
+    std::vector<Transaction> mempool;
+    std::map<std::string, uint64_t> balances;
+    std::map<std::string, uint64_t> nonces;
+    std::set<std::string> peers; // Format: "ip:port"
+    std::string selfEndpoint;
+    uint64_t totalEmittedSupply = 0;
+    uint32_t currentDifficulty = 2;
+    std::string minerRewardAddress;
+    std::atomic<bool> miningActive{false};
+    std::atomic<uint64_t> hashrate{0};
+} node;
+
+void initGenesisBlock() {
+    Block genesis;
+    genesis.height = 0;
+    genesis.timestamp = 1767225600ULL; // Fixed deterministic genesis timestamp
+    genesis.prevHash = "0000000000000000000000000000000000000000000000000000000000000000";
+    genesis.minerAddress = "QUANTUMVAULT_FAIR_LAUNCH_GENESIS";
+    genesis.rewardQuants = 0;
+    genesis.difficulty = 2;
+    genesis.nonce = 0;
+    genesis.hash = sha3_256_hex("QUANTUMVAULT_GENESIS_BLOCK_2026");
+    node.chain.push_back(genesis);
+}
+
+// Recomputes all balances & nonces cleanly from Block #0 to tip (used after chain sync)
+void rebuildStateFromChain() {
+    node.balances.clear();
+    node.nonces.clear();
+    node.totalEmittedSupply = 0;
+
+    for (size_t i = 1; i < node.chain.size(); ++i) {
+        const Block& b = node.chain[i];
+        for (const auto& tx : b.transactions) {
+            if (node.balances[tx.from] >= tx.amountQuants) {
+                node.balances[tx.from] -= tx.amountQuants;
+                node.balances[tx.to] += tx.amountQuants;
+                node.nonces[tx.from] = tx.nonce + 1;
+            }
+        }
+        node.balances[b.minerAddress] += b.rewardQuants;
+        node.totalEmittedSupply += b.rewardQuants;
+    }
+    node.currentDifficulty = node.chain.back().difficulty;
+}
+
+const std::string CHAIN_DB_FILE = "chain.dat";
+
+void saveChainToDisk() {
+    std::ofstream out(CHAIN_DB_FILE, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    for (const auto& b : node.chain) {
+        out << b.toJson() << "\n";
+    }
+}
+
+bool loadChainFromDisk() {
+    std::ifstream in(CHAIN_DB_FILE);
+    if (!in) return false;
+
+    std::vector<Block> loadedChain;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty()) {
+            loadedChain.push_back(parseBlockJson(line));
+        }
+    }
+
+    if (loadedChain.empty()) return false;
+
+    for (size_t i = 1; i < loadedChain.size(); ++i) {
+        if (!validateBlock(loadedChain[i], loadedChain[i - 1])) {
+            std::cerr << "[ERROR] Corrupted Block #" << i << " in chain.dat!\n";
+            return false;
+        }
+    }
+
+    node.chain = std::move(loadedChain);
+    rebuildStateFromChain();
+    return true;
+}
+
+
+
+// Parses a serialized Block JSON object
+Block parseBlockJson(const std::string& json) {
+    Block b;
+    b.height = std::stoull(getJsonValue(json, "height"));
+    b.timestamp = std::stoull(getJsonValue(json, "timestamp"));
+    b.prevHash = getJsonValue(json, "prevHash");
+    b.minerAddress = getJsonValue(json, "minerAddress");
+    b.rewardQuants = std::stoull(getJsonValue(json, "rewardQuants"));
+    b.difficulty = std::stoul(getJsonValue(json, "difficulty"));
+    b.nonce = std::stoull(getJsonValue(json, "nonce"));
+    b.hash = getJsonValue(json, "hash");
+
+    size_t txArrPos = json.find("\"transactions\":[");
+    if (txArrPos != std::string::npos) {
+        size_t cur = txArrPos + 16;
+        while (cur < json.size() && json[cur] != ']') {
+            size_t objStart = json.find('{', cur);
+            if (objStart == std::string::npos) break;
+            size_t objEnd = json.find('}', objStart);
+            if (objEnd == std::string::npos) break;
+            std::string txStr = json.substr(objStart, objEnd - objStart + 1);
+
+            Transaction tx;
+            tx.from = getJsonValue(txStr, "from");
+            tx.to = getJsonValue(txStr, "to");
+            tx.amountQuants = std::stoull(getJsonValue(txStr, "amountQuants"));
+            tx.nonce = std::stoull(getJsonValue(txStr, "nonce"));
+            tx.rawTx = getJsonValue(txStr, "raw");
+            tx.senderPublicKeyHex = getJsonValue(txStr, "senderPublicKey");
+            tx.signatureHex = getJsonValue(txStr, "signature");
+            b.transactions.push_back(tx);
+            cur = objEnd + 1;
+        }
+    }
+    return b;
+}
+
+// Validates PoW hash, link to previous block, and ML-DSA-65 signatures
+bool validateBlock(const Block& b, const Block& prevBlock) {
+    if (b.height != prevBlock.height + 1) return false;
+    if (b.prevHash != prevBlock.hash) return false;
+    std::string target(b.difficulty, '0');
+    if (b.hash.substr(0, b.difficulty) != target) return false;
+    if (memoryHardPoWHash(b.buildHeader(), b.nonce) != b.hash) return false;
+
+    for (const auto& tx : b.transactions) {
+        if (!verifyPostQuantumTransaction(tx)) return false;
+    }
+    return true;
+}
+
+// Broadcasts a JSON payload to all known peers asynchronously
+void broadcastToPeers(const std::string& path, const std::string& payload) {
+    std::set<std::string> peersCopy;
+    {
+        std::lock_guard<std::mutex> lock(node.mtx);
+        peersCopy = node.peers;
+    }
+    for (const auto& peer : peersCopy) {
+        std::thread([peer, path, payload]() {
+            size_t colon = peer.find(':');
+            if (colon == std::string::npos) return;
+            std::string host = peer.substr(0, colon);
+            int port = std::stoi(peer.substr(colon + 1));
+            httplib::Client cli(host, port);
+            cli.set_connection_timeout(2);
+            cli.Post(path, payload, "application/json");
+        }).detach();
+    }
+}
+
+// Fetches the longest valid chain from peers
+void syncWithPeers() {
+    std::set<std::string> peersCopy;
+    {
+        std::lock_guard<std::mutex> lock(node.mtx);
+        peersCopy = node.peers;
+    }
+
+    for (const auto& peer : peersCopy) {
+        size_t colon = peer.find(':');
+        if (colon == std::string::npos) continue;
+        std::string host = peer.substr(0, colon);
+        int port = std::stoi(peer.substr(colon + 1));
+
+        httplib::Client cli(host, port);
+        cli.set_connection_timeout(3);
+
+        // Register ourselves with the peer
+        if (!node.selfEndpoint.empty()) {
+            cli.Post("/p2p/register", "{\"peer\":\"" + node.selfEndpoint + "\"}", "application/json");
+        }
+
+        auto res = cli.Get("/p2p/chain");
+        if (!res || res->status != 200) continue;
+
+        // Parse array of blocks
+        std::vector<Block> candidateChain;
+        size_t pos = res->body.find('[');
+        if (pos == std::string::npos) continue;
+        pos++;
+
+        while (pos < res->body.size()) {
+            size_t bStart = res->body.find("{\"height\":", pos);
+            if (bStart == std::string::npos) break;
+            size_t txClose = res->body.find("]}", bStart);
+            if (txClose == std::string::npos) break;
+            std::string blockJson = res->body.substr(bStart, txClose - bStart + 2);
+            candidateChain.push_back(parseBlockJson(blockJson));
+            pos = txClose + 2;
+        }
+
+        std::lock_guard<std::mutex> lock(node.mtx);
+        if (candidateChain.size() > node.chain.size() && candidateChain[0].hash == node.chain[0].hash) {
+            bool allValid = true;
+            for (size_t i = 1; i < candidateChain.size(); ++i) {
+                if (!validateBlock(candidateChain[i], candidateChain[i - 1])) {
+                    allValid = false;
+                    break;
+                }
+            }
+            if (allValid) {
+                node.chain = std::move(candidateChain);
+                rebuildStateFromChain();
+                std::cout << "[P2P SYNC] Synchronized longer chain from " << peer
+                          << " -> New Height: #" << node.chain.back().height << "\n";
+            }
+        }
+    }
+}
+
+void minerWorker() {
+    uint64_t nonce = 0;
+    uint64_t hashesThisSecond = 0;
+    auto lastRateTime = std::chrono::steady_clock::now();
+
+    while (node.miningActive.load()) {
+        Block candidate;
+        {
+            std::lock_guard<std::mutex> lock(node.mtx);
+            const Block& tip = node.chain.back();
+            candidate.height = tip.height + 1;
+            candidate.prevHash = tip.hash;
+            candidate.minerAddress = node.minerRewardAddress;
+            candidate.difficulty = node.currentDifficulty;
+            candidate.transactions = node.mempool;
+            candidate.rewardQuants = calculateBlockReward(node.totalEmittedSupply);
+        }
+
+        std::string header = candidate.buildHeader();
+        std::string powHash = memoryHardPoWHash(header, nonce);
+        hashesThisSecond++;
+
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - lastRateTime).count() >= 1) {
+            node.hashrate = hashesThisSecond;
+            hashesThisSecond = 0;
+            lastRateTime = now;
+        }
+
+        std::string target(candidate.difficulty, '0');
+        if (powHash.substr(0, candidate.difficulty) == target) {
+            bool broadcast = false;
+            std::string blockJson;
+
+            {
+                std::lock_guard<std::mutex> lock(node.mtx);
+                if (node.chain.back().height + 1 == candidate.height) {
+                    candidate.timestamp = static_cast<uint64_t>(std::time(nullptr));
+                    candidate.nonce = nonce;
+                    candidate.hash = powHash;
+
+                    uint64_t actualTime = candidate.timestamp - node.chain.back().timestamp;
+                    if (actualTime < (TARGET_BLOCK_TIME / 2) && node.currentDifficulty < 6) {
+                        node.currentDifficulty++;
+                    } else if (actualTime > (TARGET_BLOCK_TIME * 2) && node.currentDifficulty > 1) {
+                        node.currentDifficulty--;
+                    }
+
+                    node.chain.push_back(candidate);
+                    node.mempool.clear();
+                    rebuildStateFromChain();
+
+                    if (node.chain.size() >= 2) {
+                    uint64_t actualTime = node.chain.back().timestamp - node.chain[node.chain.size() - 2].timestamp;
+                        if (actualTime < (TARGET_BLOCK_TIME / 2) && node.currentDifficulty < 6) {
+                            node.currentDifficulty++;
+                             } else if (actualTime > (TARGET_BLOCK_TIME * 2) && node.currentDifficulty > 1) {
+                                node.currentDifficulty--;
+                            }
+                    }
+                    
+                    saveChainToDisk();
+
+                    blockJson = candidate.toJson();
+                    broadcast = true;
+
+                    std::cout << "[BLOCK #" << candidate.height << "] Mined! Reward: +"
+                              << std::fixed << std::setprecision(2) << (candidate.rewardQuants / (double)QUANTS_PER_QXC)
+                              << " QXC | Hash: " << powHash.substr(0, 16)
+                              << "... | Diff: " << candidate.difficulty
+                              << " | Rate: " << node.hashrate.load() << " H/s\n";
+                    nonce = 0;
+                }
+            }
+
+            if (broadcast) {
+                broadcastToPeers("/p2p/receive_block", blockJson);
+            }
+        } else {
+            nonce++;
+        }
+    }
+}
+void printUsage(const char* progName) {
+    std::cout << "Usage: " << progName << " [OPTIONS]\n\n"
+              << "Modes:\n"
+              << "  (default)                     Run in Node-Only mode (RPC & P2P validator, 0% mining CPU)\n"
+              << "  -m, --miner-address <QX...>   Enable ASIC-resistant CPU mining to the specified QX address\n\n"
+              << "Network & P2P Options:\n"
+              << "  -b, --bind <IP>               Bind RPC/P2P interface (default: 127.0.0.1, use 0.0.0.0 for LAN/WAN)\n"
+              << "  -p, --port <PORT>             Set RPC/P2P port (default: " << QUANTUMVAULT_RPC_PORT << ")\n"
+              << "      --peer <IP:PORT>          Connect to an existing peer node (can be used multiple times)\n"
+              << "      --public-ip <IP:PORT>     Announce your reachable IP:PORT to peers\n"
+              << "  -h, --help                    Show this help message\n\n"
+              << "Examples:\n"
+              << "  " << progName << " --bind 0.0.0.0\n"
+              << "  " << progName << " -m QX23241ba586803c1ecead62073a23b2d8d6d8111e --peer 192.168.1.50:19947\n";
+}
+
+int main(int argc, char* argv[]) {
+    uint16_t rpcPort = QUANTUMVAULT_RPC_PORT;
+    std::string bindHost = "127.0.0.1";
+    bool minerFlagProvided = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            printUsage(argv[0]);
+            return 0;
+        } else if (arg == "-m" || arg == "--miner-address") {
+            if (i + 1 >= argc) { std::cerr << "[ERROR] Missing wallet address after " << arg << "\n"; return 1; }
+            node.minerRewardAddress = argv[++i];
+            minerFlagProvided = true;
+        } else if (arg == "-b" || arg == "--bind") {
+            if (i + 1 >= argc) { std::cerr << "[ERROR] Missing IP after " << arg << "\n"; return 1; }
+            bindHost = argv[++i];
+        } else if (arg == "-p" || arg == "--port") {
+            if (i + 1 >= argc) { std::cerr << "[ERROR] Missing port after " << arg << "\n"; return 1; }
+            rpcPort = static_cast<uint16_t>(std::stoi(argv[++i]));
+        } else if (arg == "--peer") {
+            if (i + 1 >= argc) { std::cerr << "[ERROR] Missing IP:PORT after --peer\n"; return 1; }
+            node.peers.insert(argv[++i]);
+        } else if (arg == "--public-ip") {
+            if (i + 1 >= argc) { std::cerr << "[ERROR] Missing IP:PORT after --public-ip\n"; return 1; }
+            node.selfEndpoint = argv[++i];
+        } else {
+            std::cerr << "[ERROR] Unknown flag: " << arg << "\n";
+            printUsage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (minerFlagProvided && !isValidQXAddress(node.minerRewardAddress)) {
+        std::cerr << "[ERROR] Invalid QX wallet address syntax: '" << node.minerRewardAddress << "'\n";
+        return 1;
+    }
+
+    OQS_init();
+
+    if (loadChainFromDisk()) {
+    std::cout << "[STORAGE] Blockchain geladen (" << node.chain.size() << " Bloecke aus " << CHAIN_DB_FILE << ")\n";
+    } else {
+    initGenesisBlock();
+    saveChainToDisk();
+    std::cout << "[STORAGE] Neuer Genesis-Block erstellt und in " << CHAIN_DB_FILE << " gespeichert.\n";
+    }
+
+
+    std::cout << "==============================================================\n";
+    std::cout << "   QUANTUMVAULT P2P NODE & ASIC-RESISTANT MINER (QXC NETWORK) \n";
+    std::cout << "==============================================================\n";
+    std::cout << "Mode      : " << (minerFlagProvided ? "FULL NODE + CPU MINER" : "NODE-ONLY (RPC & P2P VALIDATOR)") << "\n";
+    std::cout << "Consensus : Memory-Hard PoW | 60s Target | Smooth Decay + Tail\n";
+    std::cout << "Signatures: NIST ML-DSA-65 (Post-Quantum) | SHA3-256          \n";
+    std::cout << "--------------------------------------------------------------\n";
+
+    httplib::Server rpc;
+
+    rpc.set_default_headers({
+        {"Access-Control-Allow-Origin", "*"},
+        {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
+        {"Access-Control-Allow-Headers", "Content-Type"}
+    });
+    rpc.Options(".*", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
+
+    // === WALLET RPC ENDPOINTS ===
+    rpc.Get("/rpc/status", [rpcPort](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(node.mtx);
+        std::stringstream ss;
+        ss << "{\"network\":\"QuantumVault Mainnet\""
+           << ",\"mode\":\"" << (node.miningActive.load() ? "miner" : "node-only") << "\""
+           << ",\"rpcPort\":" << rpcPort
+           << ",\"peers\":" << node.peers.size()
+           << ",\"height\":" << node.chain.back().height
+           << ",\"difficulty\":" << node.currentDifficulty
+           << ",\"hashrate\":" << node.hashrate.load()
+           << ",\"mempoolSize\":" << node.mempool.size()
+           << ",\"totalSupplyQXC\":" << std::fixed << std::setprecision(2)
+           << (node.totalEmittedSupply / (double)QUANTS_PER_QXC) << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    rpc.Get("/rpc/balance", [](const httplib::Request& req, httplib::Response& res) {
+        std::string addr = req.has_param("address") ? req.get_param_value("address") : "";
+        std::lock_guard<std::mutex> lock(node.mtx);
+        uint64_t balQuants = node.balances[addr];
+        uint64_t nextNonce = node.nonces.count(addr) ? node.nonces[addr] : 1;
+
+        std::stringstream ss;
+        ss << "{\"address\":\"" << addr << "\""
+           << ",\"balanceQXC\":" << std::fixed << std::setprecision(4) << (balQuants / (double)QUANTS_PER_QXC)
+           << ",\"nonce\":" << nextNonce << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    rpc.Post("/rpc/send_tx", [](const httplib::Request& req, httplib::Response& res) {
+        Transaction tx;
+        tx.senderPublicKeyHex = getJsonValue(req.body, "senderPublicKey");
+        tx.rawTx = getJsonValue(req.body, "raw");
+        tx.signatureHex = getJsonValue(req.body, "signature");
+        tx.to = getJsonValue(req.body, "to");
+        std::string amtStr = getJsonValue(req.body, "amount");
+
+        size_t fPos = tx.rawTx.find("FROM:");
+        size_t tPos = tx.rawTx.find("|TO:");
+        size_t nPos = tx.rawTx.find("|NONCE:");
+        size_t tsPos = tx.rawTx.find("|TS:");
+        if (fPos == std::string::npos || tPos == std::string::npos || nPos == std::string::npos) {
+            res.status = 400;
+            res.set_content("{\"error\":\"Invalid transaction format.\"}", "application/json");
+            return;
+        }
+
+        tx.from = tx.rawTx.substr(fPos + 5, tPos - (fPos + 5));
+        tx.nonce = std::stoull(tx.rawTx.substr(nPos + 7, tsPos - (nPos + 7)));
+        double amtDouble = amtStr.empty() ? 0.0 : std::stod(amtStr);
+        tx.amountQuants = static_cast<uint64_t>(amtDouble * QUANTS_PER_QXC);
+
+        if (!verifyPostQuantumTransaction(tx)) {
+            res.status = 401;
+            res.set_content("{\"error\":\"ML-DSA-65 signature INVALID.\"}", "application/json");
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(node.mtx);
+            if (node.balances[tx.from] < tx.amountQuants) {
+                res.status = 400;
+                res.set_content("{\"error\":\"Insufficient QXC balance.\"}", "application/json");
+                return;
+            }
+            node.mempool.push_back(tx);
+        }
+
+        std::cout << "[MEMPOOL] Verified TX accepted: " << amtDouble << " QXC -> Broadcasting to peers...\n";
+        broadcastToPeers("/p2p/receive_tx", tx.toJson());
+        res.set_content("{\"ok\":true}", "application/json");
+    });
+    // === P2P NETWORK ENDPOINTS ===
+    rpc.Post("/p2p/register", [](const httplib::Request& req, httplib::Response& res) {
+        std::string peer = getJsonValue(req.body, "peer");
+        if (!peer.empty()) {
+            std::lock_guard<std::mutex> lock(node.mtx);
+            if (node.peers.insert(peer).second) {
+                std::cout << "[P2P] New peer connected: " << peer << "\n";
+            }
+        }
+        res.set_content("{\"ok\":true}", "application/json");
+    });
+
+    rpc.Get("/p2p/chain", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(node.mtx);
+        std::stringstream ss;
+        ss << "[";
+        for (size_t i = 0; i < node.chain.size(); ++i) {
+            ss << node.chain[i].toJson() << (i + 1 < node.chain.size() ? "," : "");
+        }
+        ss << "]";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    rpc.Post("/p2p/receive_tx", [](const httplib::Request& req, httplib::Response& res) {
+        Transaction tx;
+        tx.from = getJsonValue(req.body, "from");
+        tx.to = getJsonValue(req.body, "to");
+        tx.amountQuants = std::stoull(getJsonValue(req.body, "amountQuants"));
+        tx.nonce = std::stoull(getJsonValue(req.body, "nonce"));
+        tx.rawTx = getJsonValue(req.body, "raw");
+        tx.senderPublicKeyHex = getJsonValue(req.body, "senderPublicKey");
+        tx.signatureHex = getJsonValue(req.body, "signature");
+
+        if (!verifyPostQuantumTransaction(tx)) {
+            res.status = 400;
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(node.mtx);
+        for (const auto& existing : node.mempool) {
+            if (existing.signatureHex == tx.signatureHex) {
+                res.set_content("{\"ok\":true}", "application/json");
+                return;
+            }
+        }
+        if (node.balances[tx.from] >= tx.amountQuants) {
+            node.mempool.push_back(tx);
+            std::cout << "[P2P MEMPOOL] Received valid TX from peer: " << tx.from.substr(0, 10) << "...\n";
+        }
+        res.set_content("{\"ok\":true}", "application/json");
+    });
+
+    rpc.Post("/p2p/receive_block", [](const httplib::Request& req, httplib::Response& res) {
+        Block incoming = parseBlockJson(req.body);
+        bool accepted = false;
+        bool needFullSync = false;
+
+        {
+            std::lock_guard<std::mutex> lock(node.mtx);
+            const Block& tip = node.chain.back();
+            if (incoming.height == tip.height + 1 && validateBlock(incoming, tip)) {
+                node.chain.push_back(incoming);
+                node.mempool.clear();
+                rebuildStateFromChain();
+                accepted = true;
+                std::cout << "[P2P BLOCK #" << incoming.height << "] Accepted from peer! Hash: "
+                          << incoming.hash.substr(0, 16) << "...\n";
+            } else if (incoming.height > tip.height + 1) {
+                needFullSync = true;
+            }
+        }
+
+        if (accepted) {
+            broadcastToPeers("/p2p/receive_block", req.body);
+        } else if (needFullSync) {
+            std::thread(syncWithPeers).detach();
+        }
+        res.set_content("{\"ok\":true}", "application/json");
+    });
+
+    // Initial P2P Chain Sync on startup + periodic background sync
+    if (!node.peers.empty()) {
+        std::cout << "[P2P] Syncing with " << node.peers.size() << " peer(s)...\n";
+        syncWithPeers();
+        std::thread([]() {
+            while (true) {
+                std::this_thread::sleep_for(std::chrono::seconds(15));
+                syncWithPeers();
+            }
+        }).detach();
+    }
+
+    std::cout << "[RPC/P2P] Listening on http://" << bindHost << ":" << rpcPort << "\n";
+
+    if (minerFlagProvided) {
+        node.miningActive = true;
+        std::thread minerThread(minerWorker);
+        minerThread.detach();
+        std::cout << "[MINER] CPU Miner ACTIVE -> Rewards to: " << node.minerRewardAddress << "\n\n";
+    } else {
+        std::cout << "[MINER] Disabled (Node-Only mode). Pass -m <QX...> to mine.\n\n";
+    }
+
+    rpc.listen(bindHost, rpcPort);
+
+    OQS_destroy();
+    return 0;
+}

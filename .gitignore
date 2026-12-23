@@ -1,0 +1,12 @@
+# Local blockchain database (never commit local chain state)
+chain.dat
+*.dat
+
+# Compiled binaries and object files
+QuantumNode
+*.exe
+*.o
+*.obj
+
+# IDE settings
+.vscode/
