@@ -399,7 +399,6 @@ void broadcastToPeers(const std::string& path, const std::string& payload) {
     }
 }
 
-// Fetches the longest valid chain from peers
 void syncWithPeers() {
     std::set<std::string> peersCopy;
     {
@@ -408,23 +407,43 @@ void syncWithPeers() {
     }
 
     for (const auto& peer : peersCopy) {
+        if (peer == node.selfEndpoint) continue;
         size_t colon = peer.find(':');
         if (colon == std::string::npos) continue;
         std::string host = peer.substr(0, colon);
         int port = std::stoi(peer.substr(colon + 1));
 
         httplib::Client cli(host, port);
-        cli.set_connection_timeout(3);
+        cli.set_connection_timeout(2);
 
-        // Register ourselves with the peer
+        // 1. Register ourselves with the peer
         if (!node.selfEndpoint.empty()) {
             cli.Post("/p2p/register", "{\"peer\":\"" + node.selfEndpoint + "\"}", "application/json");
         }
 
+        // 2. Peer-Exchange: Discover new peers known by this neighbor
+        auto peersRes = cli.Get("/p2p/peers");
+        if (peersRes && peersRes->status == 200) {
+            size_t pos = 0;
+            while ((pos = peersRes->body.find('"', pos)) != std::string::npos) {
+                size_t end = peersRes->body.find('"', pos + 1);
+                if (end == std::string::npos) break;
+                std::string discovered = peersRes->body.substr(pos + 1, end - (pos + 1));
+                pos = end + 1;
+
+                if (!discovered.empty() && discovered != node.selfEndpoint && discovered.find(':') != std::string::npos) {
+                    std::lock_guard<std::mutex> lock(node.mtx);
+                    if (node.peers.insert(discovered).second) {
+                        std::cout << "[P2P MESH] Discovered new peer via Peer-Exchange: " << discovered << "\n";
+                    }
+                }
+            }
+        }
+
+        // 3. Longest-Chain Sync
         auto res = cli.Get("/p2p/chain");
         if (!res || res->status != 200) continue;
 
-        // Parse array of blocks
         std::vector<Block> candidateChain;
         size_t pos = res->body.find('[');
         if (pos == std::string::npos) continue;
@@ -452,12 +471,14 @@ void syncWithPeers() {
             if (allValid) {
                 node.chain = std::move(candidateChain);
                 rebuildStateFromChain();
+                saveChainToDisk();
                 std::cout << "[P2P SYNC] Synchronized longer chain from " << peer
                           << " -> New Height: #" << node.chain.back().height << "\n";
             }
         }
     }
 }
+
 
 void minerWorker() {
     uint64_t nonce = 0;
@@ -707,6 +728,19 @@ int main(int argc, char* argv[]) {
             }
         }
         res.set_content("{\"ok\":true}", "application/json");
+    });
+
+    // P2P Peer-Exchange: Share known peers across the mesh network
+    rpc.Get("/p2p/peers", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(node.mtx);
+        std::stringstream ss;
+        ss << "[";
+        size_t idx = 0;
+        for (const auto& p : node.peers) {
+            ss << "\"" << escapeJson(p) << "\"" << (++idx < node.peers.size() ? "," : "");
+        }
+        ss << "]";
+        res.set_content(ss.str(), "application/json");
     });
 
     rpc.Get("/p2p/chain", [](const httplib::Request&, httplib::Response& res) {
