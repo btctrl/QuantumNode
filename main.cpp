@@ -922,7 +922,7 @@ int main(int argc, char* argv[]) {
 
         std::cout << "[MEMPOOL] Verified TX accepted: " << amtDouble << " QXC -> Broadcasting to peers...\n";
         broadcastToPeers("/p2p/receive_tx", tx.toJson());
-        res.set_content("{\"ok\":true,\"txHash\":\"" + tx.getHash() + "\"}", "application/json");
+        res.set_content("{\"ok\":true}", "application/json");
     });
     // === P2P NETWORK ENDPOINTS ===
     rpc.Post("/p2p/register", [](const httplib::Request& req, httplib::Response& res) {
@@ -933,7 +933,7 @@ int main(int argc, char* argv[]) {
                 std::cout << "[P2P] New peer connected: " << peer << "\n";
             }
         }
-        res.set_content("{\"ok\":true,\"txHash\":\"" + tx.getHash() + "\"}", "application/json");
+        res.set_content("{\"ok\":true}", "application/json");
     });
 
     // P2P Peer-Exchange: Share known peers across the mesh network
@@ -978,7 +978,7 @@ int main(int argc, char* argv[]) {
         std::lock_guard<std::mutex> lock(node.mtx);
         for (const auto& existing : node.mempool) {
             if (existing.signatureHex == tx.signatureHex) {
-                res.set_content("{\"ok\":true,\"txHash\":\"" + tx.getHash() + "\"}", "application/json");
+        res.set_content("{\"ok\":true}", "application/json");
                 return;
             }
         }
@@ -986,7 +986,7 @@ int main(int argc, char* argv[]) {
             node.mempool.push_back(tx);
             std::cout << "[P2P MEMPOOL] Received valid TX from peer: " << tx.from.substr(0, 10) << "...\n";
         }
-        res.set_content("{\"ok\":true,\"txHash\":\"" + tx.getHash() + "\"}", "application/json");
+        res.set_content("{\"ok\":true}", "application/json");
     });
 
     rpc.Post("/p2p/receive_block", [](const httplib::Request& req, httplib::Response& res) {
@@ -1014,7 +1014,7 @@ int main(int argc, char* argv[]) {
         } else if (needFullSync) {
             std::thread(syncWithPeers).detach();
         }
-        res.set_content("{\"ok\":true,\"txHash\":\"" + tx.getHash() + "\"}", "application/json");
+        res.set_content("{\"ok\":true}", "application/json");
     });
 
     // Initial P2P Chain Sync on startup + periodic background sync
