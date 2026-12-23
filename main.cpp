@@ -573,6 +573,7 @@ int main(int argc, char* argv[]) {
     uint16_t rpcPort = QUANTUMVAULT_RPC_PORT;
     std::string bindHost = "127.0.0.1";
     std::string dataDir = ".";
+    uint32_t minerThreads = 1; 
     bool minerFlagProvided = false;
 
     for (int i = 1; i < argc; ++i) {
