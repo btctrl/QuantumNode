@@ -14,6 +14,7 @@
 #include <set>
 #include <chrono>
 #include <fstream>
+#include <filesystem>
 #include <oqs/oqs.h>
 #include <openssl/evp.h>
 
@@ -290,10 +291,11 @@ void rebuildStateFromChain() {
     node.currentDifficulty = node.chain.back().difficulty;
 }
 
-const std::string CHAIN_DB_FILE = "chain.dat";
+std::string CHAIN_DB_PATH = "chain.dat";
+
 
 void saveChainToDisk() {
-    std::ofstream out(CHAIN_DB_FILE, std::ios::binary | std::ios::trunc);
+    std::ofstream out(CHAIN_DB_PATH, std::ios::binary | std::ios::trunc);
     if (!out) return;
     for (const auto& b : node.chain) {
         out << b.toJson() << "\n";
@@ -301,7 +303,7 @@ void saveChainToDisk() {
 }
 
 bool loadChainFromDisk() {
-    std::ifstream in(CHAIN_DB_FILE);
+    std::ifstream in(CHAIN_DB_PATH);
     if (!in) return false;
 
     std::vector<Block> loadedChain;
@@ -316,7 +318,7 @@ bool loadChainFromDisk() {
 
     for (size_t i = 1; i < loadedChain.size(); ++i) {
         if (!validateBlock(loadedChain[i], loadedChain[i - 1])) {
-            std::cerr << "[ERROR] Corrupted Block #" << i << " in chain.dat!\n";
+            std::cerr << "[ERROR] Corrupted Block #" << i << " in " << CHAIN_DB_PATH << "!\n";
             return false;
         }
     }
@@ -569,6 +571,7 @@ void printUsage(const char* progName) {
               << "  (default)                     Run in Node-Only mode (RPC & P2P validator, 0% mining CPU)\n"
               << "  -m, --miner-address <QX...>   Enable ASIC-resistant CPU mining to the specified QX address\n\n"
               << "Network & P2P Options:\n"
+              << "  -d, --data-dir <PATH>         Directory to store chain.dat (default: current folder)\n"
               << "  -b, --bind <IP>               Bind RPC/P2P interface (default: 127.0.0.1, use 0.0.0.0 for LAN/WAN)\n"
               << "  -p, --port <PORT>             Set RPC/P2P port (default: " << QUANTUMVAULT_RPC_PORT << ")\n"
               << "      --peer <IP:PORT>          Connect to an existing peer node (can be used multiple times)\n"
@@ -582,6 +585,7 @@ void printUsage(const char* progName) {
 int main(int argc, char* argv[]) {
     uint16_t rpcPort = QUANTUMVAULT_RPC_PORT;
     std::string bindHost = "127.0.0.1";
+    std::string dataDir = ".";
     bool minerFlagProvided = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -596,6 +600,13 @@ int main(int argc, char* argv[]) {
         } else if (arg == "-b" || arg == "--bind") {
             if (i + 1 >= argc) { std::cerr << "[ERROR] Missing IP after " << arg << "\n"; return 1; }
             bindHost = argv[++i];
+         // =====================================================================
+        // STELLE 2: IN DER FOR-SCHLEIFE (Flag -d / --data-dir abfangen)
+        // =====================================================================
+        } else if (arg == "-d" || arg == "--data-dir") {
+            if (i + 1 >= argc) { std::cerr << "[ERROR] Missing directory path after " << arg << "\n"; return 1; }
+            dataDir = argv[++i];
+        // ==================================
         } else if (arg == "-p" || arg == "--port") {
             if (i + 1 >= argc) { std::cerr << "[ERROR] Missing port after " << arg << "\n"; return 1; }
             rpcPort = static_cast<uint16_t>(std::stoi(argv[++i]));
@@ -617,14 +628,20 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    std::filesystem::path dirPath(dataDir);
+    if (!std::filesystem::exists(dirPath)) {
+        std::filesystem::create_directories(dirPath);
+    }
+    CHAIN_DB_PATH = (dirPath / "chain.dat").string();
+
     OQS_init();
 
-   if (loadChainFromDisk()) {
-    std::cout << "[STORAGE] Loaded blockchain (" << node.chain.size() << " blocks from " << CHAIN_DB_FILE << ")\n";
+  if (loadChainFromDisk()) {
+    std::cout << "[STORAGE] Loaded blockchain (" << node.chain.size() << " blocks from " << CHAIN_DB_PATH << ")\n";
 } else {
     initGenesisBlock();
     saveChainToDisk();
-    std::cout << "[STORAGE] Created new genesis block and saved to " << CHAIN_DB_FILE << "\n";
+    std::cout << "[STORAGE] Created new genesis block and saved to " << CHAIN_DB_PATH << "\n";
 }
 
 
