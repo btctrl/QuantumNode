@@ -194,7 +194,7 @@ std::string computeMerkleRoot(const std::vector<Transaction>& txs) {
     }
     std::vector<std::string> layer;
     for (const auto& tx : txs) {
-        layer.push_back(blake3_256_hex(tx.toJson()));
+        layer.push_back(tx.getHash());
     }
     while (layer.size() > 1) {
         if (layer.size() % 2 != 0) {
@@ -1056,6 +1056,7 @@ int main(int argc, char* argv[]) {
     OQS_destroy();
     return 0;
 }
+
 
 
 
