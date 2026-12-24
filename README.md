@@ -88,3 +88,9 @@ To keep your node running continuously in the background on a Linux server:
    sudo systemctl daemon-reload
    sudo systemctl enable --now quantumnode
    ```
+
+---
+
+## Related Ecosystem Repositories
+* **Post-Quantum HD Wallet (QuantumWallet):** [https://github.com/btctrl/QuantumWallet](https://github.com/btctrl/QuantumWallet) — Desktop & browser-based BIP-39 / ML-DSA-65 wallet to manage keys and broadcast transactions to this node.
+* **Technical Reference:** See [FAQ.md](FAQ.md) for cryptography specs, tokenomics, and comparisons with Bitcoin/EVM.
